@@ -1,0 +1,7 @@
+{
+"label":"Limpar Ports",
+"icon":"icon.png",
+"iconsel":"iconsel.png",
+"launch":"launch.sh",
+"description":"Remove sobras de ports excluidos da memoria - Por Rhuan Felipe"
+}

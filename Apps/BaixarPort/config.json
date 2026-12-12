@@ -1,0 +1,7 @@
+{
+"label":"Baixar Port",
+"icon":"icon.png",
+"iconsel":"iconsel.png",
+"launch":"launch.sh",
+"description":"Baixar e instalar ports do Google Drive - Desenvolvido por Rhuan Felipe"
+}
