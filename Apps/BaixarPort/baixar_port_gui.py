@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
+import asyncio
 import glob
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import html
 import json
+import logging
 import os
 import re
 import select
 import shutil
+import socket
 import ssl
 import struct
 import subprocess
@@ -23,6 +30,10 @@ DRIVE_FOLDER_ID = "1MQfg2nV8Dctg6suejbnNL9vKwfzPwBju"
 DRIVE_FOLDER_URL = f"https://drive.google.com/drive/folders/{DRIVE_FOLDER_ID}"
 SD_ROOT = "/mnt/SDCARD"
 APP_DIR = os.path.join(SD_ROOT, "Apps", "BaixarPort")
+LIBS_DIR = os.path.join(APP_DIR, "libs")
+if os.path.isdir(LIBS_DIR) and LIBS_DIR not in sys.path:
+    sys.path.insert(0, LIBS_DIR)
+TG_CONFIG_PATH = os.path.join(APP_DIR, "telegram_config.json")
 COVERS_DIR = os.path.join(APP_DIR, "covers")
 TMP_ROOT = os.path.join(SD_ROOT, "Data", "ports", "_baixarport_tmp")
 SEVEN_ZZ = os.path.join(SD_ROOT, "System", "bin", "7zz")
@@ -38,6 +49,7 @@ TITLE_OVERRIDES = {
     "deadcells": "Dead Cells",
     "godofwarbetrayal": "God of War: Betrayal",
     "gow collection": "God of War Collection",
+    "gow collection vita": "God of War Collection",
     "horizonchase": "Horizon Chase",
     "katanazero": "Katana ZERO",
     "marvelcosmicinvasion": "MARVEL Cosmic Invasion",
@@ -85,6 +97,8 @@ def clean_display_title(filename):
     s = re.sub(r"[_\-]+", " ", base)
     s = re.sub(r"\b(crossmix|trimui|portmaster|tsp)\b", "", s, flags=re.I)
     s = " ".join(s.split())
+    if s.lower() in TITLE_OVERRIDES:
+        return TITLE_OVERRIDES[s.lower()]
     return s[:1].upper() + s[1:] if s else filename
 
 
@@ -97,6 +111,182 @@ def decode_drive_name(raw_name):
     s = raw_name.replace("\\x27", "'").replace("\\x22", '"').replace("\\x26", "&")
     s = s.replace("\\u0027", "'").replace("\\u0026", "&")
     return html.unescape(s)
+
+
+def has_telegram_session():
+    if not os.path.isfile(TG_CONFIG_PATH):
+        return False
+    try:
+        with open(TG_CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if cfg.get("string_session"):
+            return True
+        sess_name = cfg.get("session_name", "baixarport")
+        return os.path.isfile(os.path.join(APP_DIR, f"{sess_name}.session"))
+    except Exception:
+        return False
+
+
+def _create_telegram_client(reachable=None, quiet=False):
+    if not os.path.isfile(TG_CONFIG_PATH):
+        raise RuntimeError("telegram_config.json nao encontrado.")
+    with open(TG_CONFIG_PATH, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    api_id = int(cfg["api_id"])
+    api_hash = cfg["api_hash"]
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.network.connection.tcpabridged import ConnectionTcpAbridged
+    tg_log = logging.getLogger("telethon")
+    tg_log.setLevel(logging.INFO)
+    if not tg_log.handlers:
+        _h = logging.StreamHandler(sys.stdout)
+        _h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        tg_log.addHandler(_h)
+    str_sess = cfg.get("string_session")
+    if str_sess:
+        session_arg = StringSession(str_sess)
+    else:
+        sess_path = os.path.join(APP_DIR, cfg.get("session_name", "baixarport"))
+        if not os.path.isfile(f"{sess_path}.session"):
+            raise RuntimeError("Sessao Telegram nao encontrada. Rode telegram_login.py no PC.")
+        session_arg = sess_path
+
+    dc_ip = getattr(session_arg, "server_address", None) or "149.154.175.53"
+    dc_port = getattr(session_arg, "port", None) or 443
+    dc_id = getattr(session_arg, "dc_id", None) or 1
+
+    if reachable is None:
+        candidates = [(dc_ip, dc_port)]
+        if dc_id == 1:
+            for alt_ip, alt_port in (("149.154.175.53", 443), ("149.154.175.50", 443), (dc_ip, 80)):
+                if (alt_ip, alt_port) not in candidates:
+                    candidates.append((alt_ip, alt_port))
+
+        for cip, cport in candidates:
+            try:
+                with socket.create_connection((cip, cport), timeout=4):
+                    reachable = (cip, cport)
+                    break
+            except Exception as se:
+                print(f"[TG] TCP check {cip}:{cport} failed: {se}", flush=True)
+
+        if reachable is None:
+            try:
+                with socket.create_connection(("drive.google.com", 443), timeout=4):
+                    raise RuntimeError(f"Sem rota para Telegram ({dc_ip}:{dc_port}).")
+            except RuntimeError:
+                raise
+            except Exception:
+                raise RuntimeError("Sem conexao com a internet no Trimui. Verifique o Wi-Fi.")
+
+    if str_sess and reachable != (dc_ip, dc_port):
+        session_arg.set_dc(dc_id, reachable[0], reachable[1])
+
+    if not quiet:
+        print(f"[TG] Connecting to {reachable[0]}:{reachable[1]} (time={int(time.time())})...", flush=True)
+    client = TelegramClient(
+        session_arg,
+        api_id,
+        api_hash,
+        connection=ConnectionTcpAbridged,
+        timeout=15,
+        connection_retries=2,
+        retry_delay=1,
+        receive_updates=False,
+    )
+    client._resolved_reachable = reachable
+    return client
+
+
+def split_multipart_name(filename):
+    """Group multi-part archives (e.g. .part1.rar/.part2.rar, .zip.001, .z01, .r00)."""
+    m = re.match(r"^(.+?)\.part(\d+)\.(rar|zip|7z)$", filename, re.I)
+    if m:
+        base, pnum, ext = m.group(1), int(m.group(2)), m.group(3).upper()
+        canon = f"{base}.{m.group(3).lower()}"
+        return canon.lower(), pnum, canon, ext
+
+    m = re.match(r"^(.+?\.(zip|rar|7z))\.(\d{3})$", filename, re.I)
+    if m:
+        canon, ext, pnum = m.group(1), m.group(2).upper(), int(m.group(3))
+        return canon.lower(), pnum, canon, ext
+
+    m = re.match(r"^(.+?)\.([zr])(\d{2})$", filename, re.I)
+    if m:
+        base, kind, pnum = m.group(1), m.group(2).lower(), int(m.group(3))
+        ext_low = "zip" if kind == "z" else "rar"
+        canon = f"{base}.{ext_low}"
+        return canon.lower(), pnum + 1, canon, ext_low.upper()
+
+    m = re.match(r"^(.+?)\.(zip|rar|7z)$", filename, re.I)
+    if m:
+        return filename.lower(), 0, filename, m.group(2).upper()
+
+    return None, 0, filename, "ARC"
+
+
+def fetch_telegram_files():
+    async def _run():
+        asyncio.get_running_loop().time = time.time
+        client = _create_telegram_client()
+        await client.connect()
+        print("[TG] Connected! Checking auth...", flush=True)
+        try:
+            if not await client.is_user_authorized():
+                raise RuntimeError("Sessao Telegram expirada. Rode telegram_login.py no PC.")
+            groups = {}
+            async for msg in client.iter_messages("me", limit=200):
+                if not msg.document or not msg.file:
+                    continue
+                name = msg.file.name or ""
+                gkey, pnum, canon_name, ext_badge = split_multipart_name(name)
+                if not gkey:
+                    continue
+                sz = msg.file.size or 0
+                dt_str = msg.date.strftime("%d/%m/%Y") if msg.date else "-"
+                part_entry = {
+                    "tg_msg_id": msg.id,
+                    "name": name,
+                    "size": sz,
+                    "part_num": pnum,
+                    "date_str": dt_str,
+                }
+                if gkey not in groups:
+                    groups[gkey] = {
+                        "canon_name": canon_name,
+                        "ext": ext_badge,
+                        "parts": [],
+                    }
+                groups[gkey]["parts"].append(part_entry)
+
+            items = []
+            for gkey, grp in groups.items():
+                parts = grp["parts"]
+                parts.sort(key=lambda p: (p["part_num"], p["name"].lower()))
+                total_sz = sum(p["size"] for p in parts)
+                first = parts[0]
+                is_multi = len(parts) > 1
+                badge = f"{len(parts)} PTS" if is_multi else grp["ext"]
+                items.append({
+                    "id": f"tg_{first['tg_msg_id']}",
+                    "tg_msg_id": first["tg_msg_id"],
+                    "source": "telegram",
+                    "name": grp["canon_name"] if is_multi else first["name"],
+                    "title": clean_display_title(grp["canon_name"]),
+                    "ext": badge,
+                    "is_folder": False,
+                    "parts": parts,
+                    "size": total_sz,
+                    "date_str": first["date_str"],
+                })
+            return items
+        finally:
+            await client.disconnect()
+
+    items = asyncio.run(_run())
+    items.sort(key=lambda x: x["title"].lower())
+    return items
 
 
 def fetch_drive_entries(folder_id):
@@ -169,48 +359,170 @@ def format_size(num_bytes):
     return f"{num_bytes:.1f} TB"
 
 
-def fetch_cover_for_item(item):
+def parse_drive_html_error(body):
+    low = body.lower()
+    if "quota exceeded" in low or "too many users have viewed or downloaded" in low:
+        return "Limite de download do Google Drive excedido para este arquivo."
+    m_title = re.search(r"<title>(.*?)</title>", body, re.I | re.S)
+    if m_title:
+        title = html.unescape(" ".join(m_title.group(1).split()))
+        if title:
+            return f"Google Drive retornou HTML: {title}"
+    return "Google Drive retornou HTML em vez do arquivo."
+
+
+_COVER_STOPWORDS = {"the", "a", "an", "of", "and", "in", "on", "at", "to", "for", "super", "new", "my"}
+_COVER_EDITION_RE = re.compile(
+    r"\b(collection|hd|remastered|remake|definitive|edition|complete|vita|psp|ps2|ps1|dx|plus|deluxe|goty|ultimate|anniversary|trilogy|anthology|port|crossmix|trimui|tsp|beta|classic)\b",
+    re.I,
+)
+
+
+def _build_cover_queries(title):
+    queries = []
+
+    def _add(s):
+        s = " ".join(s.split()).strip(" :-–—")
+        if s and s.lower() not in [q.lower() for q in queries]:
+            queries.append(s)
+
+    _add(title)
+    no_sub = re.split(r"[:\-–—]", title, maxsplit=1)[0].strip()
+    if len(no_sub) >= 4:
+        _add(no_sub)
+
+    stripped = _COVER_EDITION_RE.sub("", title)
+    _add(stripped)
+    if no_sub:
+        _add(_COVER_EDITION_RE.sub("", no_sub))
+
+    words = [w for w in re.sub(r"[^\w\s]", " ", stripped).split() if w]
+    for n in range(len(words) - 1, 0, -1):
+        cand_words = list(words[:n])
+        while len(cand_words) > 1 and cand_words[-1].lower() in _COVER_STOPWORDS:
+            cand_words.pop()
+        cand = " ".join(cand_words)
+        if len(cand_words) == 1 and (len(cand) < 5 or cand.lower() in _COVER_STOPWORDS):
+            continue
+        _add(cand)
+    return queries
+
+
+def _cover_title_matches(query, candidate_title):
+    if not candidate_title:
+        return False
+    cand_low = candidate_title.lower()
+    q_compact = re.sub(r"[^a-z0-9]", "", query.lower())
+    c_compact = re.sub(r"[^a-z0-9]", "", cand_low)
+    if q_compact and (q_compact in c_compact or c_compact in q_compact):
+        return True
+    q_words = [w.lower() for w in re.findall(r"[a-zA-Z0-9]{3,}", query) if w.lower() not in _COVER_STOPWORDS]
+    if not q_words:
+        return True
+    hits = sum(1 for w in q_words if w in cand_low)
+    needed = len(q_words) if len(q_words) <= 2 else max(2, len(q_words) - 1)
+    return hits >= needed
+
+
+def _download_image_bytes(url, ua, timeout_sec):
+    req = urllib.request.Request(url, headers={"User-Agent": ua})
+    img_bytes = urllib.request.urlopen(req, timeout=timeout_sec, context=SSL_CTX).read()
+    return img_bytes if img_bytes and len(img_bytes) > 500 else None
+
+
+def _fetch_steam_cover(q, rem_timeout):
+    api = "https://store.steampowered.com/api/storesearch/?term=" + urllib.parse.quote(q) + "&l=english&cc=US"
+    req = urllib.request.Request(api, headers={"User-Agent": USER_AGENT})
+    data = json.loads(urllib.request.urlopen(req, timeout=rem_timeout(), context=SSL_CTX).read().decode("utf-8", "ignore"))
+    s_items = data.get("items") or []
+    for s_item in s_items[:3]:
+        if not _cover_title_matches(q, s_item.get("name", "")):
+            continue
+        appid = s_item.get("id")
+        if not appid:
+            continue
+        for img_url in (
+            f"https://cdn.akamai.steamstatic.com/steam/apps/{appid}/header.jpg",
+            s_item.get("tiny_image"),
+        ):
+            if not img_url:
+                continue
+            try:
+                img_bytes = _download_image_bytes(img_url, USER_AGENT, rem_timeout())
+                if img_bytes:
+                    return img_bytes
+            except Exception:
+                continue
+    return None
+
+
+def _fetch_wiki_cover(q, rem_timeout):
+    try:
+        w_url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(q.replace(" ", "_"))
+        req = urllib.request.Request(w_url, headers={"User-Agent": "BaixarPort/1.0"})
+        data = json.loads(urllib.request.urlopen(req, timeout=rem_timeout(), context=SSL_CTX).read().decode("utf-8", "ignore"))
+        thumb = (data.get("thumbnail") or {}).get("source")
+        if thumb:
+            img_bytes = _download_image_bytes(thumb, "BaixarPort/1.0", rem_timeout())
+            if img_bytes:
+                return img_bytes
+    except Exception:
+        pass
+
+    try:
+        s_url = (
+            "https://en.wikipedia.org/w/api.php?action=query&format=json"
+            "&generator=search&gsrlimit=3&prop=pageimages&pithumbsize=600"
+            "&gsrsearch=" + urllib.parse.quote(f"{q} video game")
+        )
+        req = urllib.request.Request(s_url, headers={"User-Agent": "BaixarPort/1.0"})
+        data = json.loads(urllib.request.urlopen(req, timeout=rem_timeout(), context=SSL_CTX).read().decode("utf-8", "ignore"))
+        pages = list(((data.get("query") or {}).get("pages") or {}).values())
+        pages.sort(key=lambda p: p.get("index", 99))
+        for page in pages:
+            thumb = (page.get("thumbnail") or {}).get("source")
+            if thumb and _cover_title_matches(q, page.get("title", "")):
+                img_bytes = _download_image_bytes(thumb, "BaixarPort/1.0", rem_timeout())
+                if img_bytes:
+                    return img_bytes
+    except Exception:
+        pass
+    return None
+
+
+def fetch_cover_for_item(item, max_seconds=10.0):
     os.makedirs(COVERS_DIR, exist_ok=True)
     out_path = os.path.join(COVERS_DIR, f"{item['id']}.jpg")
     if os.path.isfile(out_path) and os.path.getsize(out_path) > 500:
         return out_path
 
-    q = item["title"]
-    # 1. Try Steam Store Search
-    try:
-        api = "https://store.steampowered.com/api/storesearch/?term=" + urllib.parse.quote(q) + "&l=english&cc=US"
-        req = urllib.request.Request(api, headers={"User-Agent": USER_AGENT})
-        data = json.loads(urllib.request.urlopen(req, timeout=8, context=SSL_CTX).read().decode("utf-8", "ignore"))
-        s_items = data.get("items") or []
-        if s_items:
-            appid = s_items[0].get("id")
-            img_url = f"https://cdn.akamai.steamstatic.com/steam/apps/{appid}/header.jpg"
-            try:
-                img_bytes = urllib.request.urlopen(urllib.request.Request(img_url, headers={"User-Agent": USER_AGENT}), timeout=8, context=SSL_CTX).read()
-            except Exception:
-                img_url = s_items[0].get("tiny_image")
-                img_bytes = urllib.request.urlopen(urllib.request.Request(img_url, headers={"User-Agent": USER_AGENT}), timeout=8, context=SSL_CTX).read()
-            if img_bytes:
-                with open(out_path, "wb") as f:
-                    f.write(img_bytes)
-                return out_path
-    except Exception:
-        pass
+    deadline = time.time() + max_seconds
+    def rem_timeout():
+        return min(3.0, max(0.5, deadline - time.time()))
 
-    # 2. Fallback: Wikipedia REST API
-    try:
-        w_url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(q.replace(" ", "_"))
-        req = urllib.request.Request(w_url, headers={"User-Agent": "BaixarPort/1.0"})
-        data = json.loads(urllib.request.urlopen(req, timeout=8, context=SSL_CTX).read().decode("utf-8", "ignore"))
-        thumb = (data.get("thumbnail") or {}).get("source")
-        if thumb:
-            img_bytes = urllib.request.urlopen(urllib.request.Request(thumb, headers={"User-Agent": "BaixarPort/1.0"}), timeout=8, context=SSL_CTX).read()
+    queries = _build_cover_queries(item["title"])
+    for q in queries:
+        if time.time() >= deadline:
+            break
+        try:
+            img_bytes = _fetch_steam_cover(q, rem_timeout)
             if img_bytes:
                 with open(out_path, "wb") as f:
                     f.write(img_bytes)
                 return out_path
-    except Exception:
-        pass
+        except Exception:
+            pass
+
+        if time.time() >= deadline:
+            break
+        try:
+            img_bytes = _fetch_wiki_cover(q, rem_timeout)
+            if img_bytes:
+                with open(out_path, "wb") as f:
+                    f.write(img_bytes)
+                return out_path
+        except Exception:
+            pass
 
     return None
 
@@ -218,15 +530,35 @@ def fetch_cover_for_item(item):
 class EvdevInput:
     def __init__(self):
         self.fds = []
+        self.grabbed_fds = []
         self.last_repeat_t = {}
         for path in sorted(glob.glob("/dev/input/event*")):
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
                 self.fds.append(fd)
+                if fcntl is not None:
+                    try:
+                        keybits = bytearray(96)
+                        fcntl.ioctl(fd, 0x80604521, keybits)
+                        has_power = bool(keybits[14] & (1 << 4))
+                        has_gamepad = bool(keybits[38] & 1)
+                        if has_power and not has_gamepad:
+                            fcntl.ioctl(fd, 0x40044590, 1)
+                            self.grabbed_fds.append(fd)
+                            print(f"[INPUT] Grabbed power key device: {path}", flush=True)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
     def close(self):
+        for fd in self.grabbed_fds:
+            try:
+                if fcntl is not None:
+                    fcntl.ioctl(fd, 0x40044590, 0)
+            except Exception:
+                pass
+        self.grabbed_fds = []
         for fd in self.fds:
             try:
                 os.close(fd)
@@ -251,6 +583,10 @@ class EvdevInput:
                 _, _, ev_type, code, value = struct.unpack("llHHi", data[off:off + 24])
                 act = None
                 if ev_type == 1 and value in (1, 2):
+                    if code == 116:
+                        if value == 1:
+                            actions.append("POWER")
+                        continue
                     if value == 2:
                         if now - self.last_repeat_t.get(code, 0) < 0.11:
                             continue
@@ -264,10 +600,12 @@ class EvdevInput:
                         106: "RIGHT", 547: "RIGHT",
                         28: "A", 57: "A", 305: "A", 315: "A",
                         1: "B", 14: "B", 304: "B", 314: "B", 316: "B",
-                        307: "X",
-                        308: "Y",
+                        307: "Y",
+                        308: "X",
                         310: "L1",
                         311: "R1",
+                        312: "L2",
+                        313: "R2",
                     }.get(code)
                 elif ev_type == 3:
                     if code == 17:
@@ -291,28 +629,24 @@ def find_ci_child(parent, target_lower):
 
 
 def find_sd_payload_root(extract_dir):
-    for folder in ("roms", "data", "imgs"):
-        if find_ci_child(extract_dir, folder):
-            return ("sd_tree", extract_dir)
-
-    entries = [
-        os.path.join(extract_dir, e)
-        for e in os.listdir(extract_dir)
-        if os.path.isdir(os.path.join(extract_dir, e))
-    ]
-    if len(entries) == 1:
-        sub = entries[0]
-        for folder in ("roms", "data", "imgs"):
-            if find_ci_child(sub, folder):
-                return ("sd_tree", sub)
+    def has_sd_tree(d):
+        return any(find_ci_child(d, f) for f in ("roms", "data", "imgs"))
 
     def has_sh(d):
         return any(f.lower().endswith(".sh") and os.path.isfile(os.path.join(d, f)) for f in os.listdir(d))
 
-    if has_sh(extract_dir):
-        return ("portmaster", extract_dir)
-    if len(entries) == 1 and has_sh(entries[0]):
-        return ("portmaster", entries[0])
+    if has_sd_tree(extract_dir) or has_sh(extract_dir):
+        return ("unified", extract_dir)
+
+    entries = [
+        os.path.join(extract_dir, e)
+        for e in os.listdir(extract_dir)
+        if e != "__MACOSX" and os.path.isdir(os.path.join(extract_dir, e))
+    ]
+    if len(entries) == 1:
+        sub = entries[0]
+        if has_sd_tree(sub) or has_sh(sub):
+            return ("unified", sub)
 
     return (None, None)
 
@@ -341,68 +675,68 @@ def install_extracted_payload(layout, payload_root):
     installed_sh = []
     total_items = 0
 
-    if layout == "sd_tree":
-        roms_dir = find_ci_child(payload_root, "roms")
-        if roms_dir:
-            ports_rom_dir = find_ci_child(roms_dir, "ports")
-            if ports_rom_dir:
-                dst = os.path.join(SD_ROOT, "Roms", "PORTS")
-                total_items += move_merge_tree(ports_rom_dir, dst)
-                for fname in os.listdir(dst):
-                    if fname.lower().endswith(".sh"):
-                        try:
-                            os.chmod(os.path.join(dst, fname), 0o755)
-                        except Exception:
-                            pass
-                installed_sh = [f for f in os.listdir(dst) if f.lower().endswith(".sh")][:3]
+    roms_dst = os.path.join(SD_ROOT, "Roms", "PORTS")
+    data_dst = os.path.join(SD_ROOT, "Data", "ports")
+    imgs_dst = os.path.join(SD_ROOT, "Imgs", "PORTS")
+    os.makedirs(roms_dst, exist_ok=True)
+    os.makedirs(data_dst, exist_ok=True)
+    os.makedirs(imgs_dst, exist_ok=True)
 
-        data_dir = find_ci_child(payload_root, "data")
-        if data_dir:
-            ports_data_dir = find_ci_child(data_dir, "ports")
-            if ports_data_dir:
-                total_items += move_merge_tree(ports_data_dir, os.path.join(SD_ROOT, "Data", "ports"))
-
-        imgs_dir = find_ci_child(payload_root, "imgs")
-        if imgs_dir:
-            ports_imgs_dir = find_ci_child(imgs_dir, "ports")
-            if ports_imgs_dir:
-                total_items += move_merge_tree(ports_imgs_dir, os.path.join(SD_ROOT, "Imgs", "PORTS"))
-
-    elif layout == "portmaster":
-        roms_dst = os.path.join(SD_ROOT, "Roms", "PORTS")
-        data_dst = os.path.join(SD_ROOT, "Data", "ports")
-        imgs_dst = os.path.join(SD_ROOT, "Imgs", "PORTS")
-        os.makedirs(roms_dst, exist_ok=True)
-        os.makedirs(data_dst, exist_ok=True)
-        os.makedirs(imgs_dst, exist_ok=True)
-
-        for entry in os.listdir(payload_root):
-            src_p = os.path.join(payload_root, entry)
-            low = entry.lower()
-            if os.path.isfile(src_p) and low.endswith(".sh"):
-                dst_p = os.path.join(roms_dst, entry)
-                if os.path.exists(dst_p):
-                    os.remove(dst_p)
-                shutil.move(src_p, dst_p)
+    # 1. Handle SD-tree subfolders (Roms/PORTS, Data/ports, Imgs/PORTS) if present
+    roms_dir = find_ci_child(payload_root, "roms")
+    if roms_dir:
+        ports_rom_dir = find_ci_child(roms_dir, "ports")
+        if ports_rom_dir:
+            new_sh = [f for f in os.listdir(ports_rom_dir) if f.lower().endswith(".sh")]
+            total_items += move_merge_tree(ports_rom_dir, roms_dst)
+            for fname in new_sh:
                 try:
-                    os.chmod(dst_p, 0o755)
+                    os.chmod(os.path.join(roms_dst, fname), 0o755)
                 except Exception:
                     pass
-                installed_sh.append(entry)
-                total_items += 1
-            elif os.path.isfile(src_p) and low.endswith((".png", ".jpg", ".jpeg")):
-                dst_p = os.path.join(imgs_dst, entry)
-                if os.path.exists(dst_p):
-                    os.remove(dst_p)
+                installed_sh.append(fname)
+
+    data_dir = find_ci_child(payload_root, "data")
+    if data_dir:
+        ports_data_dir = find_ci_child(data_dir, "ports")
+        if ports_data_dir:
+            total_items += move_merge_tree(ports_data_dir, data_dst)
+
+    imgs_dir = find_ci_child(payload_root, "imgs")
+    if imgs_dir:
+        ports_imgs_dir = find_ci_child(imgs_dir, "ports")
+        if ports_imgs_dir:
+            total_items += move_merge_tree(ports_imgs_dir, imgs_dst)
+
+    # 2. Also handle PortMaster flat layout items (.sh, images, game folders) at payload_root
+    handled_dirs = {"roms", "data", "imgs", "__macosx"}
+    for entry in os.listdir(payload_root):
+        src_p = os.path.join(payload_root, entry)
+        low = entry.lower()
+        if os.path.isfile(src_p) and low.endswith(".sh"):
+            dst_p = os.path.join(roms_dst, entry)
+            if os.path.exists(dst_p):
+                os.remove(dst_p)
+            shutil.move(src_p, dst_p)
+            try:
+                os.chmod(dst_p, 0o755)
+            except Exception:
+                pass
+            installed_sh.append(entry)
+            total_items += 1
+        elif os.path.isfile(src_p) and low.endswith((".png", ".jpg", ".jpeg")):
+            dst_p = os.path.join(imgs_dst, entry)
+            if os.path.exists(dst_p):
+                os.remove(dst_p)
+            shutil.move(src_p, dst_p)
+            total_items += 1
+        elif os.path.isdir(src_p) and low not in handled_dirs:
+            dst_p = os.path.join(data_dst, entry)
+            if not os.path.exists(dst_p):
                 shutil.move(src_p, dst_p)
                 total_items += 1
-            elif os.path.isdir(src_p):
-                dst_p = os.path.join(data_dst, entry)
-                if not os.path.exists(dst_p):
-                    shutil.move(src_p, dst_p)
-                    total_items += 1
-                else:
-                    total_items += move_merge_tree(src_p, dst_p)
+            else:
+                total_items += move_merge_tree(src_p, dst_p)
 
     cache_db = os.path.join(SD_ROOT, "Roms", "PORTS", "PORTS_cache7.db")
     if os.path.exists(cache_db):
@@ -412,6 +746,333 @@ def install_extracted_payload(layout, payload_root):
             pass
 
     return total_items, installed_sh
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+class InstallRunner:
+    def __init__(self, on_progress, cancel_ev, on_proc=None):
+        self.on_progress = on_progress
+        self.cancel_ev = cancel_ev
+        self.on_proc = on_proc
+        self._step = ""
+        self._pct = 0.0
+
+    def _emit(self, step=None, pct=None, detail=None):
+        if step is not None:
+            self._step = step
+        if pct is not None:
+            self._pct = pct
+        self.on_progress(self._step, self._pct, detail if detail is not None else "")
+
+    def _download_telegram_file(self, msg_id, dest_path):
+        async def _run():
+            asyncio.get_running_loop().time = time.time
+            if self.cancel_ev.is_set():
+                raise DownloadCancelled()
+            client = _create_telegram_client()
+            await client.connect()
+            clients = [client]
+            worker_tasks = []
+            watcher_task = None
+            try:
+                if self.cancel_ev.is_set():
+                    raise DownloadCancelled()
+                if not await client.is_user_authorized():
+                    raise RuntimeError("Sessao Telegram expirada. Rode telegram_login.py no PC.")
+                msg = await client.get_messages("me", ids=msg_id)
+                if not msg or not msg.document:
+                    raise RuntimeError("Arquivo nao encontrado nas Mensagens Salvas.")
+
+                doc = msg.document
+                total = doc.size or 0
+                start_t = time.time()
+                last_ui_t = 0.0
+                received = 0
+
+                def _update_ui(done_bytes):
+                    nonlocal last_ui_t
+                    if self.cancel_ev.is_set():
+                        return
+                    now = time.time()
+                    if now - last_ui_t >= 0.2 or (total and done_bytes >= total):
+                        last_ui_t = now
+                        elapsed = max(now - start_t, 0.1)
+                        speed = done_bytes / elapsed
+                        if total > 0:
+                            pct = min(100.0, done_bytes * 100.0 / total)
+                            det = f"{format_size(done_bytes)} / {format_size(total)}  ({format_size(speed)}/s)"
+                        else:
+                            pct = self._pct
+                            det = f"Baixado: {format_size(done_bytes)}  ({format_size(speed)}/s)"
+                        self._emit(pct=pct, detail=det)
+
+                async def _watch_cancel():
+                    while not self.cancel_ev.is_set():
+                        await asyncio.sleep(0.15)
+                    for wt in worker_tasks:
+                        wt.cancel()
+                    for c in list(clients):
+                        try:
+                            await c.disconnect()
+                        except Exception:
+                            pass
+
+                watcher_task = asyncio.create_task(_watch_cancel())
+
+                if total <= 2 * 1024 * 1024:
+                    def _small_cb(r, t):
+                        if self.cancel_ev.is_set():
+                            raise DownloadCancelled()
+                        _update_ui(r)
+                    t_dl = asyncio.create_task(client.download_media(msg, file=dest_path, progress_callback=_small_cb))
+                    worker_tasks.append(t_dl)
+                    try:
+                        await t_dl
+                    except asyncio.CancelledError:
+                        if self.cancel_ev.is_set():
+                            raise DownloadCancelled()
+                        raise
+                    return
+
+                extra_count = 5 if total >= 10 * 1024 * 1024 else 3
+                reachable = getattr(client, "_resolved_reachable", None)
+                extra_clients = [_create_telegram_client(reachable=reachable, quiet=True) for _ in range(extra_count)]
+                conn_res = await asyncio.gather(
+                    *(ec.connect() for ec in extra_clients),
+                    return_exceptions=True,
+                )
+                for ec, res in zip(extra_clients, conn_res):
+                    if not isinstance(res, Exception) and not self.cancel_ev.is_set():
+                        clients.append(ec)
+                    else:
+                        try:
+                            await ec.disconnect()
+                        except Exception:
+                            pass
+
+                if self.cancel_ev.is_set():
+                    raise DownloadCancelled()
+
+                n_workers = len(clients)
+                part_size = 512 * 1024
+                stride = n_workers * part_size
+                print(f"[TG] Downloading {total} bytes with {n_workers} parallel worker(s)", flush=True)
+
+                with open(dest_path, "wb", buffering=part_size) as f:
+                    async def _worker(w_idx, w_client):
+                        nonlocal received
+                        cur_off = w_idx * part_size
+                        if cur_off >= total:
+                            return
+                        async for chunk in w_client._iter_download(
+                            doc,
+                            offset=cur_off,
+                            stride=stride,
+                            chunk_size=part_size,
+                            request_size=part_size,
+                            msg_data=("me", msg_id),
+                        ):
+                            if self.cancel_ev.is_set():
+                                raise DownloadCancelled()
+                            f.seek(cur_off)
+                            f.write(chunk)
+                            cur_off += stride
+                            received += len(chunk)
+                            _update_ui(received)
+
+                    worker_tasks = [asyncio.create_task(_worker(i, c)) for i, c in enumerate(clients)]
+                    try:
+                        await asyncio.gather(*worker_tasks)
+                    except asyncio.CancelledError:
+                        if self.cancel_ev.is_set():
+                            raise DownloadCancelled()
+                        raise
+                    if self.cancel_ev.is_set():
+                        raise DownloadCancelled()
+                    f.flush()
+            finally:
+                if watcher_task is not None and not watcher_task.done():
+                    watcher_task.cancel()
+                for c in clients:
+                    try:
+                        await c.disconnect()
+                    except Exception:
+                        pass
+
+        asyncio.run(_run())
+
+    def _stream_to_file(self, resp, dest_path):
+        total = int(resp.headers.get("Content-Length") or 0)
+        downloaded = 0
+        start_t = time.time()
+        last_ui_t = 0.0
+        with open(dest_path, "wb", buffering=262144) as f:
+            while True:
+                if self.cancel_ev.is_set():
+                    raise DownloadCancelled()
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                now = time.time()
+                if now - last_ui_t >= 0.2 or (total and downloaded >= total):
+                    last_ui_t = now
+                    elapsed = max(now - start_t, 0.1)
+                    speed = downloaded / elapsed
+                    if total > 0:
+                        self._emit(
+                            pct=min(100.0, downloaded * 100.0 / total),
+                            detail=f"{format_size(downloaded)} / {format_size(total)}  ({format_size(speed)}/s)",
+                        )
+                    else:
+                        self._emit(detail=f"Baixado: {format_size(downloaded)}  ({format_size(speed)}/s)")
+
+    def _download_single(self, fid, dest_path):
+        if self.cancel_ev.is_set():
+            raise DownloadCancelled()
+        url = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=45, context=SSL_CTX) as resp:
+            if self.cancel_ev.is_set():
+                raise DownloadCancelled()
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype:
+                body = resp.read().decode("utf-8", "ignore")
+                m_uuid = re.search(r'name="uuid"\s+value="([^"]+)"', body)
+                m_conf = re.search(r'name="confirm"\s+value="([^"]+)"', body)
+                if not m_uuid:
+                    raise RuntimeError(parse_drive_html_error(body))
+                conf = m_conf.group(1) if m_conf else "t"
+                url2 = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm={conf}&uuid={m_uuid.group(1)}"
+                with urllib.request.urlopen(urllib.request.Request(url2, headers={"User-Agent": USER_AGENT}), timeout=45, context=SSL_CTX) as resp2:
+                    ctype2 = (resp2.headers.get("Content-Type") or "").lower()
+                    if "text/html" in ctype2:
+                        body2 = resp2.read().decode("utf-8", "ignore")
+                        raise RuntimeError(parse_drive_html_error(body2))
+                    self._stream_to_file(resp2, dest_path)
+            else:
+                self._stream_to_file(resp, dest_path)
+
+    def _extract_archive(self, archive_path, extract_dir):
+        if self.cancel_ev.is_set():
+            raise DownloadCancelled()
+        proc = subprocess.Popen(
+            [SEVEN_ZZ, "x", "-y", "-bsp1", f"-o{extract_dir}", archive_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        if self.on_proc:
+            self.on_proc(proc)
+        try:
+            while True:
+                if self.cancel_ev.is_set():
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    proc.wait()
+                    raise DownloadCancelled()
+                ch = proc.stdout.read(64)
+                if not ch:
+                    break
+                m = re.findall(rb"(\d+)%", ch)
+                if m:
+                    pct = float(m[-1])
+                    self._emit(
+                        pct=min(100.0, pct),
+                        detail=f"Extraindo {os.path.basename(archive_path)}: {int(pct)}%",
+                    )
+            rc = proc.wait()
+            if self.cancel_ev.is_set():
+                raise DownloadCancelled()
+            if rc != 0:
+                raise RuntimeError(f"Erro na extracao de {os.path.basename(archive_path)} (codigo {rc}).")
+        finally:
+            if self.on_proc:
+                self.on_proc(None)
+
+    def run(self, item):
+        fid = item["id"]
+        name = item["name"]
+        src_name = "Telegram Salvos" if item.get("source") == "telegram" else "Google Drive"
+        self._emit(step=f"1/3 Baixando do {src_name}...", pct=0.0, detail=name)
+
+        shutil.rmtree(TMP_ROOT, ignore_errors=True)
+        os.makedirs(TMP_ROOT, exist_ok=True)
+        extract_dir = os.path.join(TMP_ROOT, "extracted")
+        os.makedirs(extract_dir, exist_ok=True)
+
+        if item.get("source") == "telegram":
+            parts = item.get("parts") or [{"tg_msg_id": item["tg_msg_id"], "name": name}]
+            if len(parts) > 1:
+                downloaded_paths = []
+                total_f = len(parts)
+                for i, pentry in enumerate(parts, 1):
+                    if self.cancel_ev.is_set():
+                        raise DownloadCancelled()
+                    self._emit(step=f"1/3 Baixando parte {i}/{total_f}...", pct=0.0, detail=pentry["name"])
+                    dest = os.path.join(TMP_ROOT, pentry["name"])
+                    self._download_telegram_file(pentry["tg_msg_id"], dest)
+                    downloaded_paths.append(dest)
+                part1 = [p for p in downloaded_paths if re.search(r"\.(part0*1\.rar|001)$", p, re.I)]
+                if not part1:
+                    part1 = [p for p in downloaded_paths if re.search(r"\.(zip|rar|7z)$", p, re.I)]
+                to_extract = part1[:1] if part1 else downloaded_paths[:1]
+            else:
+                archive_path = os.path.join(TMP_ROOT, parts[0]["name"])
+                self._download_telegram_file(parts[0]["tg_msg_id"], archive_path)
+                to_extract = [archive_path]
+        elif item.get("is_folder"):
+            files = fetch_folder_archives(fid)
+            if not files:
+                raise RuntimeError("Nenhum arquivo .rar/.zip/.7z encontrado dentro da pasta.")
+            downloaded_paths = []
+            total_f = len(files)
+            for i, fentry in enumerate(files, 1):
+                if self.cancel_ev.is_set():
+                    raise DownloadCancelled()
+                self._emit(step=f"1/3 Baixando parte {i}/{total_f}...", pct=0.0, detail=fentry["name"])
+                dest = os.path.join(TMP_ROOT, fentry["name"])
+                self._download_single(fentry["id"], dest)
+                downloaded_paths.append(dest)
+            part1 = [p for p in downloaded_paths if re.search(r"\.(part0*1\.rar|001)$", p, re.I)]
+            to_extract = part1 if part1 else downloaded_paths
+        else:
+            archive_path = os.path.join(TMP_ROOT, name)
+            self._download_single(fid, archive_path)
+            to_extract = [archive_path]
+
+        if self.cancel_ev.is_set():
+            raise DownloadCancelled()
+
+        self._emit(step="2/3 Descompactando arquivo...", pct=0.0, detail="Isso pode levar alguns minutos em arquivos grandes.")
+        for arc in to_extract:
+            self._extract_archive(arc, extract_dir)
+
+        if self.cancel_ev.is_set():
+            raise DownloadCancelled()
+
+        self._emit(step="3/3 Organizando pastas no cartao SD...", pct=95.0, detail="Movendo para Roms/PORTS, Data/ports e Imgs/PORTS")
+        layout, payload_root = find_sd_payload_root(extract_dir)
+        if not payload_root:
+            raise RuntimeError("Estrutura nao reconhecida (esperado Roms/Data/Imgs ou .sh).")
+
+        total_items, installed_sh = install_extracted_payload(layout, payload_root)
+        if total_items == 0:
+            raise RuntimeError("Nenhum arquivo valido de port encontrado.")
+
+        try:
+            os.sync()
+        except Exception:
+            pass
+        print(f"[INSTALL] layout={layout} root={payload_root} items={total_items} sh={installed_sh}", flush=True)
+        shutil.rmtree(TMP_ROOT, ignore_errors=True)
+        sh_txt = ", ".join(installed_sh) if installed_sh else item["title"]
+        return f"Instalado: {sh_txt}"
 
 
 class AppGUI:
@@ -431,7 +1092,7 @@ class AppGUI:
         self.font_sm = sdl2.ext.FontTTF(FONT_PATH, 17, (255, 255, 255, 255))
         self.text_cache = {}
         self.cover_cache = {}
-        self.cover_pending = set()
+        self.cover_pending = {}
         self.details_cache = {}
         self.details_pending = set()
 
@@ -453,12 +1114,18 @@ class AppGUI:
         ]
 
         self.state = "LOADING"  # LOADING, LIST, CONFIRM, SEARCH, PROGRESS, DONE, ERROR
-        self.status_msg = "Conectando ao Google Drive..."
+        self.source = "telegram" if has_telegram_session() else "drive"
+        self.status_msg = "Conectando..."
         self.error_msg = ""
         self.progress_step = ""
         self.progress_pct = 0.0
         self.progress_detail = ""
         self.lock = threading.Lock()
+        self.cancel_event = threading.Event()
+        self.active_proc = None
+        self.install_seq = 0
+        self.screen_off = False
+        self.saved_led_scale = None
         self.running = True
 
     def draw_rect(self, x, y, w, h, color, fill=True):
@@ -491,25 +1158,45 @@ class AppGUI:
 
     def get_cover_texture(self, item):
         fid = item["id"]
-        if fid in self.cover_cache:
-            return self.cover_cache[fid]
+        with self.lock:
+            if fid in self.cover_cache:
+                return self.cover_cache[fid]
         path = os.path.join(COVERS_DIR, f"{fid}.jpg")
         if os.path.isfile(path) and os.path.getsize(path) > 500:
             try:
                 surf = sdl2.ext.image.load_img(path)
                 tex = sdl2.ext.renderer.Texture(self.renderer, surf)
-                self.cover_cache[fid] = tex
+                with self.lock:
+                    self.cover_cache[fid] = tex
                 return tex
             except Exception:
-                self.cover_cache[fid] = None
+                with self.lock:
+                    self.cover_cache[fid] = None
                 return None
-        if fid not in self.cover_pending:
-            self.cover_pending.add(fid)
-            threading.Thread(target=self._bg_fetch_cover, args=(item,), daemon=True).start()
+        with self.lock:
+            if fid not in self.cover_pending:
+                self.cover_pending[fid] = time.time()
+                threading.Thread(target=self._bg_fetch_cover, args=(item,), daemon=True).start()
         return None
 
     def _bg_fetch_cover(self, item):
-        fetch_cover_for_item(item)
+        fid = item["id"]
+        res = fetch_cover_for_item(item)
+        with self.lock:
+            self.cover_pending.pop(fid, None)
+            if not res:
+                self.cover_cache[fid] = None
+
+    def draw_generic_cover(self, item, x, y, w, h):
+        self.draw_rect(x + 12, y + 12, w - 24, h - 24, (22, 28, 40, 255))
+        self.draw_rect(x + 12, y + 12, w - 24, h - 24, (56, 68, 90, 255), fill=False)
+        cx = x + w // 2
+        badge = item.get("ext") or "PORT"
+        self.draw_rect(cx - 44, y + 62, 88, 32, C_ACCENT_SOFT)
+        self.draw_rect(cx - 44, y + 62, 88, 32, C_ACCENT, fill=False)
+        self.draw_text(badge, cx, y + 68, self.font_sm, C_TEXT, align="center")
+        self.draw_text(item["title"], cx, y + 122, self.font_lg, C_TEXT, max_w=w - 64, align="center")
+        self.draw_text("Capa generica  •  Port Trimui", cx, y + 172, self.font_sm, C_MUTED, max_w=w - 64, align="center")
 
     def get_item_details(self, item):
         fid = item["id"]
@@ -548,6 +1235,23 @@ class AppGUI:
 
     def _bg_fetch_details(self, item):
         fid = item["id"]
+        if item.get("source") == "telegram":
+            sz = item.get("size", 0)
+            parts_list = item.get("parts") or []
+            if len(parts_list) > 1:
+                part_strs = [f"{p['name']} ({format_size(p['size'])})" for p in parts_list]
+            else:
+                part_strs = [item["name"]]
+            installed = self._check_installed_on_sd(item)
+            with self.lock:
+                self.details_cache[fid] = {
+                    "size_str": format_size(sz) if sz > 0 else "Desconhecido",
+                    "date_str": item.get("date_str", "-"),
+                    "parts": part_strs,
+                    "installed": installed,
+                }
+            return
+
         total_bytes = 0
         last_mod = ""
         parts = []
@@ -585,12 +1289,16 @@ class AppGUI:
 
     def start_fetch_list(self):
         self.state = "LOADING"
-        self.status_msg = "Buscando lista de ports no Google Drive..."
+        src_name = "Telegram Salvos" if self.source == "telegram" else "Google Drive"
+        self.status_msg = f"Buscando lista de ports no {src_name}..."
         threading.Thread(target=self._bg_fetch_list, daemon=True).start()
 
     def _bg_fetch_list(self):
         try:
-            items = fetch_drive_files()
+            if self.source == "telegram":
+                items = fetch_telegram_files()
+            else:
+                items = fetch_drive_files()
             with self.lock:
                 self.all_items = items
                 self.refresh_installed_flags()
@@ -599,150 +1307,74 @@ class AppGUI:
                     self.state = "LIST"
                 else:
                     self.state = "ERROR"
-                    self.error_msg = "Nenhum arquivo .rar, .zip ou .7z encontrado na pasta."
+                    if self.source == "telegram":
+                        self.error_msg = "Nenhum arquivo .rar, .zip ou .7z nas Mensagens Salvas."
+                    else:
+                        self.error_msg = "Nenhum arquivo .rar, .zip ou .7z encontrado na pasta."
         except Exception as e:
             with self.lock:
                 self.state = "ERROR"
-                self.error_msg = f"Falha ao conectar no Drive: {e}"
+                src_name = "Telegram" if self.source == "telegram" else "Drive"
+                self.error_msg = f"Falha ao conectar no {src_name}: {e}"
 
     def start_install(self, item):
-        self.state = "PROGRESS"
-        self.progress_step = "1/3 Baixando do Google Drive..."
-        self.progress_pct = 0.0
-        self.progress_detail = item["name"]
-        threading.Thread(target=self._bg_install, args=(item,), daemon=True).start()
+        with self.lock:
+            self.install_seq += 1
+            my_seq = self.install_seq
+            self.cancel_event = threading.Event()
+            cancel_ev = self.cancel_event
+            self.state = "PROGRESS"
+            src_name = "Telegram Salvos" if item.get("source") == "telegram" else "Google Drive"
+            self.progress_step = f"1/3 Baixando do {src_name}..."
+            self.progress_pct = 0.0
+            self.progress_detail = item["name"]
+        threading.Thread(target=self._bg_install, args=(item, my_seq, cancel_ev), daemon=True).start()
 
-    def _download_single(self, fid, dest_path):
-        url = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=45, context=SSL_CTX) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "text/html" in ctype:
-                body = resp.read().decode("utf-8", "ignore")
-                m_uuid = re.search(r'name="uuid"\s+value="([^"]+)"', body)
-                m_conf = re.search(r'name="confirm"\s+value="([^"]+)"', body)
-                if not m_uuid:
-                    raise RuntimeError("Google Drive retornou HTML em vez do arquivo.")
-                conf = m_conf.group(1) if m_conf else "t"
-                url2 = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm={conf}&uuid={m_uuid.group(1)}"
-                resp2 = urllib.request.urlopen(urllib.request.Request(url2, headers={"User-Agent": USER_AGENT}), timeout=45, context=SSL_CTX)
-                self._stream_to_file(resp2, dest_path)
-            else:
-                self._stream_to_file(resp, dest_path)
+    def cancel_install(self):
+        with self.lock:
+            self.cancel_event.set()
+            proc = self.active_proc
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            self.state = "LIST"
 
-    def _extract_archive(self, archive_path, extract_dir):
-        proc = subprocess.Popen(
-            [SEVEN_ZZ, "x", "-y", "-bsp1", f"-o{extract_dir}", archive_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        tail = []
-        while True:
-            ch = proc.stdout.read(64)
-            if not ch:
-                break
-            m = re.findall(rb"(\d+)%", ch)
-            if m:
-                pct = float(m[-1])
-                with self.lock:
-                    self.progress_pct = min(100.0, pct)
-                    self.progress_detail = f"Extraindo {os.path.basename(archive_path)}: {int(pct)}%"
-            tail.append(ch.decode("utf-8", "ignore"))
-            if len(tail) > 15:
-                tail.pop(0)
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"Erro na extracao de {os.path.basename(archive_path)} (codigo {rc}).")
+    def _bg_install(self, item, my_seq, cancel_ev):
+        def _on_progress(step, pct, detail):
+            with self.lock:
+                if self.install_seq == my_seq and not cancel_ev.is_set():
+                    self.progress_step = step
+                    self.progress_pct = pct
+                    self.progress_detail = detail
 
-    def _bg_install(self, item):
-        fid = item["id"]
-        name = item["name"]
-        shutil.rmtree(TMP_ROOT, ignore_errors=True)
-        os.makedirs(TMP_ROOT, exist_ok=True)
-        extract_dir = os.path.join(TMP_ROOT, "extracted")
-        os.makedirs(extract_dir, exist_ok=True)
+        def _on_proc(proc):
+            with self.lock:
+                self.active_proc = proc
 
         try:
-            # 1. Download (single file or all files inside folder)
-            if item.get("is_folder"):
-                files = fetch_folder_archives(fid)
-                if not files:
-                    raise RuntimeError("Nenhum arquivo .rar/.zip/.7z encontrado dentro da pasta.")
-                downloaded_paths = []
-                total_f = len(files)
-                for i, fentry in enumerate(files, 1):
-                    with self.lock:
-                        self.progress_step = f"1/3 Baixando parte {i}/{total_f}..."
-                        self.progress_pct = 0.0
-                        self.progress_detail = fentry["name"]
-                    dest = os.path.join(TMP_ROOT, fentry["name"])
-                    self._download_single(fentry["id"], dest)
-                    downloaded_paths.append(dest)
-
-                # If multi-part (.part1.rar / .part01.rar / .001), extract only part 1
-                part1 = [p for p in downloaded_paths if re.search(r"\.(part0*1\.rar|001)$", p, re.I)]
-                to_extract = part1 if part1 else downloaded_paths
-            else:
-                archive_path = os.path.join(TMP_ROOT, name)
-                self._download_single(fid, archive_path)
-                to_extract = [archive_path]
-
-            # 2. Extract
+            runner = InstallRunner(_on_progress, cancel_ev, _on_proc)
+            status_msg = runner.run(item)
             with self.lock:
-                self.progress_step = "2/3 Descompactando arquivo..."
-                self.progress_pct = 0.0
-                self.progress_detail = "Isso pode levar alguns minutos em arquivos grandes."
-
-            for arc in to_extract:
-                self._extract_archive(arc, extract_dir)
-
-            # 3. Install
+                if self.install_seq == my_seq and not cancel_ev.is_set():
+                    self.refresh_installed_flags()
+                    self.progress_pct = 100.0
+                    self.state = "DONE"
+                    self.status_msg = status_msg
+        except DownloadCancelled:
             with self.lock:
-                self.progress_step = "3/3 Organizando pastas no cartao SD..."
-                self.progress_pct = 95.0
-                self.progress_detail = "Movendo para Roms/PORTS, Data/ports e Imgs/PORTS"
-
-            layout, payload_root = find_sd_payload_root(extract_dir)
-            if not payload_root:
-                raise RuntimeError("Estrutura nao reconhecida (esperado Roms/Data/Imgs ou .sh).")
-
-            total_items, installed_sh = install_extracted_payload(layout, payload_root)
-            if total_items == 0:
-                raise RuntimeError("Nenhum arquivo valido de port encontrado.")
-
-            shutil.rmtree(TMP_ROOT, ignore_errors=True)
-            with self.lock:
-                self.refresh_installed_flags()
-                self.progress_pct = 100.0
-                self.state = "DONE"
-                sh_txt = ", ".join(installed_sh) if installed_sh else item["title"]
-                self.status_msg = f"Instalado: {sh_txt}"
-
+                is_cur = (self.install_seq == my_seq)
+            if is_cur:
+                shutil.rmtree(TMP_ROOT, ignore_errors=True)
         except Exception as e:
-            shutil.rmtree(TMP_ROOT, ignore_errors=True)
             with self.lock:
-                self.state = "ERROR"
-                self.error_msg = str(e)
-
-    def _stream_to_file(self, resp, dest_path):
-        total = int(resp.headers.get("Content-Length") or 0)
-        downloaded = 0
-        start_t = time.time()
-        with open(dest_path, "wb") as f:
-            while True:
-                chunk = resp.read(262144)
-                if not chunk:
-                    break
-                f.write(chunk)
-                downloaded += len(chunk)
-                elapsed = max(time.time() - start_t, 0.1)
-                speed = downloaded / elapsed
-                with self.lock:
-                    if total > 0:
-                        self.progress_pct = min(100.0, downloaded * 100.0 / total)
-                        self.progress_detail = f"{format_size(downloaded)} / {format_size(total)}  ({format_size(speed)}/s)"
-                    else:
-                        self.progress_detail = f"Baixado: {format_size(downloaded)}  ({format_size(speed)}/s)"
+                still_active = (self.install_seq == my_seq and not cancel_ev.is_set())
+                if still_active:
+                    self.state = "ERROR"
+                    self.error_msg = str(e)
+            if still_active:
+                shutil.rmtree(TMP_ROOT, ignore_errors=True)
 
     def apply_search_filter(self):
         q = self.search_query.strip().lower()
@@ -756,12 +1388,69 @@ class AppGUI:
         self.idx = 0
         self.scroll = 0
 
+    def set_screen_off(self, off):
+        if off == self.screen_off:
+            return
+        dispdbg = "/sys/kernel/debug/dispdbg"
+        led_path = "/sys/class/led_anim/max_scale"
+        if off:
+            if os.path.isfile(led_path):
+                try:
+                    with open(led_path, "r") as f:
+                        self.saved_led_scale = f.read().strip()
+                except Exception:
+                    self.saved_led_scale = None
+            try:
+                for name, val in (("name", "lcd0"), ("command", "setbl"), ("param", "0"), ("start", "1")):
+                    with open(os.path.join(dispdbg, name), "w") as f:
+                        f.write(val)
+            except Exception:
+                pass
+            try:
+                if os.path.isfile(led_path):
+                    with open(led_path, "w") as f:
+                        f.write("0")
+            except Exception:
+                pass
+            self.screen_off = True
+        else:
+            try:
+                for name, val in (("name", "lcd0"), ("command", "setbl"), ("param", "255"), ("start", "1")):
+                    with open(os.path.join(dispdbg, name), "w") as f:
+                        f.write(val)
+            except Exception:
+                pass
+            try:
+                if os.path.isfile(led_path):
+                    scale = self.saved_led_scale
+                    if not scale:
+                        try:
+                            out = subprocess.check_output(["/usr/trimui/bin/shmvar", "10"], timeout=1).decode().strip()
+                            scale = str(int(out) * 4)
+                        except Exception:
+                            scale = "40"
+                    with open(led_path, "w") as f:
+                        f.write(scale)
+            except Exception:
+                pass
+            self.screen_off = False
+
     def handle_action(self, act):
+        if act == "POWER":
+            self.set_screen_off(not self.screen_off)
+            return
+        if self.screen_off:
+            return
         if self.state == "LIST":
             if act == "Y":
                 self.kb_row = 0
                 self.kb_col = 0
                 self.state = "SEARCH"
+                return
+            if act in ("L2", "R2"):
+                self.source = "drive" if self.source == "telegram" else "telegram"
+                self.search_query = ""
+                self.start_fetch_list()
                 return
             total = len(self.items)
             if total == 0:
@@ -833,7 +1522,16 @@ class AppGUI:
             elif act in ("B", "A"):
                 self.state = "LIST"
 
+        elif self.state == "PROGRESS":
+            if act == "B":
+                self.cancel_install()
+
         elif self.state in ("DONE", "ERROR"):
+            if act in ("L2", "R2"):
+                self.source = "drive" if self.source == "telegram" else "telegram"
+                self.search_query = ""
+                self.start_fetch_list()
+                return
             if act in ("A", "B"):
                 if self.items:
                     self.state = "LIST"
@@ -851,7 +1549,8 @@ class AppGUI:
         self.draw_rect(0, 0, W, 64, C_TOPBAR)
         self.draw_rect(0, 63, W, 1, C_BORDER)
         self.draw_text("Baixar Port", 32, 16, self.font_lg, C_TEXT)
-        sub = f"Por Rhuan Felipe  •  {len(self.items)} ports no Drive" if self.items else "Por Rhuan Felipe  •  Google Drive"
+        src_label = "Telegram Salvos" if self.source == "telegram" else "Google Drive"
+        sub = f"Por Rhuan Felipe  •  {len(self.items)} ports ({src_label})" if self.items else f"Por Rhuan Felipe  •  {src_label}"
         self.draw_text(sub, 215, 22, self.font_sm, C_MUTED)
         free_gb = get_free_sd_gb()
         self.draw_text(f"SD Livre: {free_gb:.1f} GB", W - 32, 20, self.font_md, C_GREEN if free_gb > 2 else C_YELLOW, align="right")
@@ -900,13 +1599,13 @@ class AppGUI:
                     dy = 108 + (280 - dh) // 2
                     self.renderer.copy(tex, dstrect=(dx, dy, dw, dh))
                 else:
-                    self.draw_text("Carregando capa...", 976, 236, self.font_sm, C_MUTED, align="center")
+                    self.draw_generic_cover(cur, *cover_box)
 
                 self.draw_text(cur["title"], 728, 404, self.font_lg, C_TEXT, max_w=496)
                 self.draw_text(f"Arquivo: {cur['name']}", 728, 444, self.font_sm, C_MUTED, max_w=496)
                 det = self.get_item_details(cur)
                 if det:
-                    part_info = f"{len(det['parts'])} parte(s)" if cur.get("is_folder") else cur["ext"]
+                    part_info = f"{len(det['parts'])} parte(s)" if (cur.get("is_folder") or len(det["parts"]) > 1) else cur["ext"]
                     self.draw_text(f"Tamanho: {det['size_str']}   •   {part_info}", 728, 472, self.font_sm, C_YELLOW, max_w=496)
                     st_txt = "Ja instalado no SD" if det["installed"] else "Nao instalado no SD"
                     st_col = C_GREEN if det["installed"] else C_MUTED
@@ -949,19 +1648,22 @@ class AppGUI:
                     self.draw_text("[B] Voltar", 830, 483, self.font_md, C_TEXT, align="center")
 
         elif self.state == "PROGRESS":
-            self.draw_rect(200, 220, 880, 250, C_PANEL)
-            self.draw_rect(200, 220, 880, 250, C_BORDER, fill=False)
+            self.draw_rect(200, 200, 880, 290, C_PANEL)
+            self.draw_rect(200, 200, 880, 290, C_BORDER, fill=False)
             with self.lock:
                 step = self.progress_step
                 pct = self.progress_pct
                 detail = self.progress_detail
-            self.draw_text(step, W // 2, 255, self.font_lg, C_TEXT, align="center")
-            self.draw_rect(260, 325, 760, 34, (14, 17, 23, 255))
-            self.draw_rect(260, 325, 760, 34, C_BORDER, fill=False)
+            self.draw_text(step, W // 2, 232, self.font_lg, C_TEXT, align="center")
+            self.draw_rect(260, 298, 760, 34, (14, 17, 23, 255))
+            self.draw_rect(260, 298, 760, 34, C_BORDER, fill=False)
             fill_w = int(756 * max(0.0, min(100.0, pct)) / 100.0)
             if fill_w > 0:
-                self.draw_rect(262, 327, fill_w, 30, C_GREEN)
-            self.draw_text(detail, W // 2, 382, self.font_md, C_MUTED, align="center", max_w=820)
+                self.draw_rect(262, 300, fill_w, 30, C_GREEN)
+            self.draw_text(detail, W // 2, 354, self.font_md, C_MUTED, align="center", max_w=820)
+            self.draw_rect(490, 412, 300, 50, C_BADGE)
+            self.draw_rect(490, 412, 300, 50, C_BORDER, fill=False)
+            self.draw_text("[B] Cancelar", W // 2, 425, self.font_md, C_TEXT, align="center")
 
         elif self.state == "DONE":
             self.draw_rect(220, 220, 840, 250, C_PANEL)
@@ -976,7 +1678,9 @@ class AppGUI:
             self.draw_rect(180, 220, 920, 250, C_PANEL)
             self.draw_rect(180, 220, 920, 250, C_RED, fill=False)
             self.draw_text("Ocorreu um Erro", W // 2, 255, self.font_lg, C_RED, align="center")
-            self.draw_text(self.error_msg, W // 2, 315, self.font_sm, C_TEXT, align="center", max_w=860)
+            self.draw_text(self.error_msg, W // 2, 310, self.font_sm, C_TEXT, align="center", max_w=860)
+            if "limite de download" in self.error_msg.lower() or "cota" in self.error_msg.lower():
+                self.draw_text("Muitos downloads recentes. Aguarde ate 24h e tente novamente.", W // 2, 345, self.font_sm, C_YELLOW, align="center", max_w=860)
             self.draw_rect(490, 395, 300, 50, C_BADGE)
             self.draw_text("[A] Voltar", W // 2, 408, self.font_md, C_TEXT, align="center")
 
@@ -1016,9 +1720,11 @@ class AppGUI:
         self.draw_rect(0, 662, W, 1, C_BORDER)
         if self.state == "SEARCH":
             legend = "[D-Pad] Mover Tecla    [A] Digitar / OK    [B / Y] Voltar para Lista"
+        elif self.state == "PROGRESS":
+            legend = "[B] Cancelar operacao    [Power] Apagar Tela (Standby)"
         else:
             b_txt = "[B] Limpar Busca" if self.search_query else "[B] Sair"
-            legend = f"[Cima/Baixo] Navegar    [L1/R1] Pagina    [A] Instalar    [Y] Buscar    [X] Atualizar    {b_txt}"
+            legend = f"[Cima/Baixo] Navegar   [A] Instalar   [Y] Buscar   [X] Atualizar   [L2] Fonte   {b_txt}"
         self.draw_text(
             legend,
             W // 2,
@@ -1032,29 +1738,34 @@ class AppGUI:
 
     def run(self):
         self.start_fetch_list()
-        while self.running:
-            for event in sdl2.ext.get_events():
-                if event.type == sdl2.SDL_QUIT:
-                    self.running = False
-                elif event.type == sdl2.SDL_KEYDOWN:
-                    sym = event.key.keysym.sym
-                    if sym == sdl2.SDLK_ESCAPE:
-                        self.handle_action("B")
-                    elif sym == sdl2.SDLK_UP:
-                        self.handle_action("UP")
-                    elif sym == sdl2.SDLK_DOWN:
-                        self.handle_action("DOWN")
-                    elif sym == sdl2.SDLK_RETURN:
-                        self.handle_action("A")
+        try:
+            while self.running:
+                for event in sdl2.ext.get_events():
+                    if event.type == sdl2.SDL_QUIT:
+                        self.running = False
+                    elif event.type == sdl2.SDL_KEYDOWN:
+                        sym = event.key.keysym.sym
+                        if sym == sdl2.SDLK_ESCAPE:
+                            self.handle_action("B")
+                        elif sym == sdl2.SDLK_UP:
+                            self.handle_action("UP")
+                        elif sym == sdl2.SDLK_DOWN:
+                            self.handle_action("DOWN")
+                        elif sym == sdl2.SDLK_RETURN:
+                            self.handle_action("A")
 
-            for act in self.evdev.poll():
-                self.handle_action(act)
+                for act in self.evdev.poll():
+                    self.handle_action(act)
 
-            self.render()
-            sdl2.SDL_Delay(16)
-
-        self.evdev.close()
-        sdl2.ext.quit()
+                if self.screen_off:
+                    sdl2.SDL_Delay(100)
+                else:
+                    self.render()
+                    sdl2.SDL_Delay(16)
+        finally:
+            self.set_screen_off(False)
+            self.evdev.close()
+            sdl2.ext.quit()
 
 
 if __name__ == "__main__":
