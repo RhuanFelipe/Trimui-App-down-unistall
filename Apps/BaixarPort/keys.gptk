@@ -1,0 +1,18 @@
+[controls]
+up = up
+down = down
+left = left
+right = right
+left_analog_up = up
+left_analog_down = down
+left_analog_left = left
+left_analog_right = right
+a = enter
+b = esc
+x = r
+y = i
+l1 = pageup
+r1 = pagedown
+start = enter
+back = esc
+guide = esc
