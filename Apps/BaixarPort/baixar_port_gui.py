@@ -298,19 +298,54 @@ def save_custom_tg_sources(entries):
         json.dump(clean, f, indent=2, ensure_ascii=False)
 
 
+def parse_tg_chat_target(chat_target):
+    if chat_target in (None, "", "me"):
+        return "me", None
+    if isinstance(chat_target, int):
+        return chat_target, None
+    s = str(chat_target).strip()
+    m = re.match(r"^(.+?)/(\d+)$", s)
+    if m:
+        base_raw, topic_id = m.group(1).strip(), int(m.group(2))
+        if re.fullmatch(r"-?\d+", base_raw):
+            return int(base_raw), topic_id
+        return base_raw, topic_id
+    if re.fullmatch(r"-?\d+", s):
+        return int(s), None
+    return s, None
+
+
 def normalize_tg_chat_input(raw_text):
     txt = (raw_text or "").strip()
     if not txt:
         return None, ""
-    m = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)(?:/.*)?$", txt, re.I)
+    mc = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/c/(\d+)(?:/(\d+))?(?:/.*)?$", txt, re.I)
+    if mc:
+        cid = int(f"-100{mc.group(1)}")
+        if mc.group(2):
+            tid = int(mc.group(2))
+            return f"{cid}/{tid}", f"Grupo {cid} #{tid}"
+        return cid, f"Grupo {cid}"
+    m = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)(?:/(\d+))?(?:/.*)?$", txt, re.I)
     if m:
         uname = m.group(1)
         if uname.lower() in ("joinchat", "c"):
             return None, ""
+        if m.group(2):
+            tid = int(m.group(2))
+            return f"@{uname}/{tid}", f"@{uname} #{tid}"
         return f"@{uname}", f"@{uname}"
+    mt = re.fullmatch(r"(-?\d+)/(\d+)", txt)
+    if mt:
+        cid, tid = int(mt.group(1)), int(mt.group(2))
+        return f"{cid}/{tid}", f"Grupo {cid} #{tid}"
     if re.fullmatch(r"-?\d+", txt):
         cid = int(txt)
         return cid, f"Grupo {cid}"
+    mu = re.fullmatch(r"@?([A-Za-z0-9_]{3,})/(\d+)", txt)
+    if mu:
+        uname, tid = mu.group(1), int(mu.group(2))
+        return f"@{uname}/{tid}", f"@{uname} #{tid}"
     uname = txt.lstrip("@")
     if re.fullmatch(r"[A-Za-z0-9_]{3,}", uname):
         return f"@{uname}", f"@{uname}"
@@ -318,13 +353,14 @@ def normalize_tg_chat_input(raw_text):
 
 
 async def _resolve_tg_peer(client, chat_target):
-    if chat_target in (None, "", "me"):
+    base_chat, _ = parse_tg_chat_target(chat_target)
+    if base_chat in (None, "", "me"):
         return "me"
     try:
-        return await client.get_input_entity(chat_target)
+        return await client.get_input_entity(base_chat)
     except Exception:
         await client.get_dialogs(limit=100)
-        return await client.get_input_entity(chat_target)
+        return await client.get_input_entity(base_chat)
 
 
 def _merge_tg_groups(groups, items_list):
@@ -376,7 +412,8 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
         try:
             if not await client.is_user_authorized():
                 raise RuntimeError("Sessao Telegram expirada. Rode telegram_login.py no PC.")
-            peer = await _resolve_tg_peer(client, chat_target)
+            base_chat, topic_id = parse_tg_chat_target(chat_target)
+            peer = await _resolve_tg_peer(client, base_chat)
             groups = dict(existing_groups) if existing_groups else {}
             seen_ids = set()
             for grp in groups.values():
@@ -385,7 +422,10 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
 
             scanned = 0
             min_msg_id = 0
-            async for msg in client.iter_messages(peer, limit=msg_limit, offset_id=offset_id):
+            iter_kwargs = {"limit": msg_limit, "offset_id": offset_id}
+            if topic_id is not None:
+                iter_kwargs["reply_to"] = topic_id
+            async for msg in client.iter_messages(peer, **iter_kwargs):
                 scanned += 1
                 if min_msg_id == 0 or msg.id < min_msg_id:
                     min_msg_id = msg.id

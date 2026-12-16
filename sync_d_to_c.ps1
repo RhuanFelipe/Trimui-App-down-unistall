@@ -13,13 +13,26 @@ $ExcludeFiles = @(
 )
 $ExcludeDirs = @('__pycache__', '_baixarport_tmp', 'covers')
 
+function Get-SdDriveRoot {
+    foreach ($drv in @('D:', 'E:', 'F:', 'G:')) {
+        if (Test-Path "$drv\Apps\BaixarPort") {
+            return $drv
+        }
+    }
+    return $null
+}
+
 function Invoke-SyncApps {
+    $sdDrive = Get-SdDriveRoot
+    if (-not $sdDrive) {
+        Write-Host "[AVISO] Cartao SD Trimui nao encontrado (D:, E:, F:, G:)." -ForegroundColor Yellow
+        return $false
+    }
     $syncedAny = $false
     foreach ($app in $Apps) {
-        $src = "D:\Apps\$app"
+        $src = "$sdDrive\Apps\$app"
         $dst = Join-Path $RepoRoot "Apps\$app"
         if (-not (Test-Path $src)) {
-            Write-Host "[AVISO] Nao encontrado no SD: $src" -ForegroundColor Yellow
             continue
         }
         if (-not (Test-Path $dst)) {
@@ -44,7 +57,8 @@ function Invoke-SyncApps {
     return $syncedAny
 }
 
-Write-Host "Sincronizando D:\Apps -> $RepoRoot\Apps..." -ForegroundColor Cyan
+$sdDrive = Get-SdDriveRoot
+Write-Host "Sincronizando $sdDrive\Apps -> $RepoRoot\Apps..." -ForegroundColor Cyan
 $changed = Invoke-SyncApps
 if (-not $changed) {
     Write-Host "[OK] Tudo ja estava sincronizado." -ForegroundColor Gray
@@ -55,19 +69,21 @@ if (-not $Watch) {
 }
 
 Write-Host ""
-Write-Host "Modo automatico ativo! Qualquer alteracao em D:\Apps\BaixarPort ou LimparPorts sera copiada para C:." -ForegroundColor Cyan
+Write-Host "Modo automatico ativo! Qualquer alteracao em $sdDrive\Apps\BaixarPort ou LimparPorts sera copiada para C:." -ForegroundColor Cyan
 Write-Host "Pressione Ctrl+C para encerrar." -ForegroundColor DarkGray
 
 $watchers = @()
-foreach ($app in $Apps) {
-    $path = "D:\Apps\$app"
-    if (Test-Path $path) {
-        $w = New-Object System.IO.FileSystemWatcher
-        $w.Path = $path
-        $w.IncludeSubdirectories = $true
-        $w.NotifyFilter = [System.IO.NotifyFilters]'FileName, LastWrite, DirectoryName'
-        $w.EnableRaisingEvents = $true
-        $watchers += $w
+if ($sdDrive) {
+    foreach ($app in $Apps) {
+        $path = "$sdDrive\Apps\$app"
+        if (Test-Path $path) {
+            $w = New-Object System.IO.FileSystemWatcher
+            $w.Path = $path
+            $w.IncludeSubdirectories = $true
+            $w.NotifyFilter = [System.IO.NotifyFilters]'FileName, LastWrite, DirectoryName'
+            $w.EnableRaisingEvents = $true
+            $watchers += $w
+        }
     }
 }
 
