@@ -164,8 +164,8 @@ class EvdevInput:
                         106: "RIGHT", 547: "RIGHT",
                         28: "A", 57: "A", 305: "A", 315: "A",
                         1: "B", 14: "B", 304: "B", 314: "B", 316: "B",
-                        307: "X",
-                        308: "Y",
+                        307: "Y",
+                        308: "X",
                     }.get(code)
                 elif ev_type == 3:
                     if code == 17:
@@ -257,9 +257,13 @@ class LimparPortsGUI:
             with self.lock:
                 self.status_msg = f"Apagando ({i}/{len(targets)}): {item['name']}..."
             try:
-                if item["is_dir"] and os.path.isdir(item["path"]):
-                    shutil.rmtree(item["path"], ignore_errors=True)
+                if os.path.islink(item["path"]):
+                    os.unlink(item["path"])
                     freed += item["bytes"]
+                elif item["is_dir"] and os.path.isdir(item["path"]):
+                    shutil.rmtree(item["path"], ignore_errors=True)
+                    if not os.path.exists(item["path"]):
+                        freed += item["bytes"]
                 elif not item["is_dir"] and os.path.isfile(item["path"]):
                     os.remove(item["path"])
                     freed += item["bytes"]
@@ -427,6 +431,10 @@ class LimparPortsGUI:
                         self.handle_action("DOWN")
                     elif sym == sdl2.SDLK_RETURN:
                         self.handle_action("A")
+                    elif sym == sdl2.SDLK_y:
+                        self.handle_action("Y")
+                    elif sym == sdl2.SDLK_x:
+                        self.handle_action("X")
 
             for act in self.evdev.poll():
                 self.handle_action(act)
@@ -435,6 +443,7 @@ class LimparPortsGUI:
             sdl2.SDL_Delay(16)
 
         self.evdev.close()
+        self.text_cache.clear()
         sdl2.ext.quit()
 
 
