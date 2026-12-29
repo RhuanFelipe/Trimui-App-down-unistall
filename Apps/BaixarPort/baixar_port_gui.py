@@ -57,8 +57,8 @@ if not os.path.isfile(FONT_PATH):
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64)"
 W, H = 1280, 720
-APP_VERSION = "1.1.2"
-APP_BUILD = 4
+APP_VERSION = "1.1.3"
+APP_BUILD = 5
 UPDATE_REPO_RAW = "https://raw.githubusercontent.com/RhuanFelipe/Trimui-App-down-unistall/main/Apps/BaixarPort"
 UPDATE_FILES = ("baixar_port_gui.py", "baixar_port.py", "config.json", "version.json", "launch.sh", "run.sh")
 JUST_UPDATED_PATH = os.path.join(APP_DIR, ".just_updated")
@@ -519,8 +519,18 @@ def _attach_tg_covers(raw_msgs, groups):
                     arc_senders.add(msg.sender_id)
 
         best_img = None
+        part_id_set = {p["tg_msg_id"] for p in parts}
+        # 0. Direct reply to the archive message
+        for im in img_msgs:
+            if im.id in used_imgs:
+                continue
+            r_to = getattr(getattr(im, "reply_to", None), "reply_to_msg_id", None)
+            if r_to in part_id_set:
+                best_img = im
+                break
+
         # 1. Same grouped album
-        if arc_grouped:
+        if best_img is None and arc_grouped:
             for im in img_msgs:
                 if im.id not in used_imgs and getattr(im, "grouped_id", None) in arc_grouped:
                     best_img = im
@@ -532,15 +542,16 @@ def _attach_tg_covers(raw_msgs, groups):
             for im in img_msgs:
                 if im.id in used_imgs or im.id <= max_pid:
                     continue
-                if im.id - max_pid > 15:
+                gap_id = im.id - max_pid
+                if gap_id > 45:
                     break
                 if _has_other_archive_between(max_pid, im.id, gkey):
                     continue
                 im_ts = im.date.timestamp() if getattr(im, "date", None) else ref_ts
-                if abs(im_ts - ref_ts) > 300:
+                if gap_id > 3 and abs(im_ts - ref_ts) > 3600:
                     continue
                 same_sender = 0 if (not arc_senders or getattr(im, "sender_id", None) in arc_senders) else 1
-                cands_after.append((same_sender, im.id - max_pid, im))
+                cands_after.append((same_sender, gap_id, im))
             if cands_after:
                 cands_after.sort(key=lambda x: (x[0], x[1]))
                 best_img = cands_after[0][2]
@@ -551,15 +562,16 @@ def _attach_tg_covers(raw_msgs, groups):
             for im in img_msgs:
                 if im.id in used_imgs or im.id >= min_pid:
                     continue
-                if min_pid - im.id > 5:
+                gap_id = min_pid - im.id
+                if gap_id > 10:
                     continue
                 if _has_other_archive_between(im.id, min_pid, gkey):
                     continue
                 im_ts = im.date.timestamp() if getattr(im, "date", None) else ref_ts
-                if abs(ref_ts - im_ts) > 180:
+                if gap_id > 3 and abs(ref_ts - im_ts) > 1800:
                     continue
                 same_sender = 0 if (not arc_senders or getattr(im, "sender_id", None) in arc_senders) else 1
-                cands_before.append((same_sender, min_pid - im.id, im))
+                cands_before.append((same_sender, gap_id, im))
             if cands_before:
                 cands_before.sort(key=lambda x: (x[0], x[1]))
                 best_img = cands_before[0][2]
@@ -653,22 +665,31 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
                         for m in msgs:
                             _process_tg_msg(m)
                         try:
-                            res_p = await client(functions.messages.SearchRequest(
-                                peer=peer,
-                                q="",
-                                filter=types.InputMessagesFilterPhotos(),
-                                min_date=None,
-                                max_date=None,
-                                offset_id=offset_id,
-                                add_offset=0,
-                                limit=min(100, max(msg_limit, 60)),
-                                max_id=0,
-                                min_id=0,
-                                hash=0,
-                                top_msg_id=topic_id,
-                            ))
-                            for pm in (getattr(res_p, "messages", None) or []):
-                                raw_msgs.append(pm)
+                            p_off = offset_id
+                            for _ in range(2):
+                                res_p = await client(functions.messages.SearchRequest(
+                                    peer=peer,
+                                    q="",
+                                    filter=types.InputMessagesFilterPhotos(),
+                                    min_date=None,
+                                    max_date=None,
+                                    offset_id=p_off,
+                                    add_offset=0,
+                                    limit=100,
+                                    max_id=0,
+                                    min_id=0,
+                                    hash=0,
+                                    top_msg_id=topic_id,
+                                ))
+                                p_msgs = getattr(res_p, "messages", None) or []
+                                if not p_msgs:
+                                    break
+                                for pm in p_msgs:
+                                    raw_msgs.append(pm)
+                                min_p_id = min(pm.id for pm in p_msgs)
+                                if len(p_msgs) < 100 or min_p_id <= min_msg_id:
+                                    break
+                                p_off = min_p_id
                         except Exception:
                             pass
                 except Exception:
@@ -1175,7 +1196,14 @@ def _download_telegram_cover(chat_target, msg_id, out_path):
             tmp_p = out_path + ".tg_tmp"
             res = await client.download_media(msg, file=tmp_p)
             if res and os.path.isfile(res) and os.path.getsize(res) > 500:
-                if res.lower().endswith(".webp"):
+                is_webp_bytes = False
+                try:
+                    with open(res, "rb") as fb:
+                        hdr = fb.read(12)
+                    is_webp_bytes = (len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP")
+                except Exception:
+                    pass
+                if res.lower().endswith(".webp") or is_webp_bytes:
                     try:
                         from PIL import Image
                         im = Image.open(res).convert("RGB")
@@ -1183,7 +1211,11 @@ def _download_telegram_cover(chat_target, msg_id, out_path):
                         os.remove(res)
                         return out_path
                     except Exception:
-                        pass
+                        try:
+                            os.remove(res)
+                        except Exception:
+                            pass
+                        return None
                 if res != out_path:
                     shutil.move(res, out_path)
                 return out_path
@@ -1212,7 +1244,7 @@ def fetch_cover_for_item(item, max_seconds=10.0):
     if os.path.isfile(out_path) and os.path.getsize(out_path) > 500:
         return out_path
 
-    if item.get("tg_cover_msg_id") and has_telegram_session():
+    if item.get("tg_cover_msg_id") and not item.get("skip_tg_cover") and has_telegram_session():
         try:
             tg_cov = _download_telegram_cover(
                 item.get("tg_cover_chat") or item.get("tg_chat") or "me",
@@ -2529,13 +2561,18 @@ class AppGUI:
                 with self.lock:
                     self.cover_cache[fid] = tex
                 return tex
-            except Exception:
-                if path.lower().endswith(".webp") and not item.get("skip_webp_cover"):
+            except Exception as e:
+                print(f"[COVER] load_img failed ({path}): {e}", flush=True)
+                if not item.get("_cover_retried"):
                     try:
                         os.remove(path)
                     except Exception:
                         pass
-                    item["skip_webp_cover"] = True
+                    item["_cover_retried"] = True
+                    if path.lower().endswith(".webp"):
+                        item["skip_webp_cover"] = True
+                    if item.get("tg_cover_msg_id"):
+                        item["skip_tg_cover"] = True
                     with self.lock:
                         if fid not in self.cover_pending:
                             self.cover_pending[fid] = time.time()
@@ -3846,17 +3883,15 @@ class AppGUI:
                 ) + max(0, len(vis_indices) - 1) * gap_x
                 cur_x = (W - total_w) // 2
 
-                # Left/right slide tabs ("abazinhas") when more items exist off-screen
+                # Discreet left/right page indicators when more items exist off-screen
                 if self.scroll > 0:
-                    self.draw_rounded_rect(12, 306, 50, 108, 16, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
-                    self.draw_text("<", 37, 332, self.font_lg, C_CYAN, align="center")
-                    self.draw_text(str(self.scroll), 37, 372, self.font_sm, C_MUTED, align="center")
+                    self.draw_rounded_rect(10, 338, 26, 42, 13, (16, 20, 32, 185), border_color=C_BORDER, border_thickness=1)
+                    self.draw_text("<", 23, 348, self.font_md, C_CYAN, align="center")
 
                 rem_right = total_items - end
                 if rem_right > 0:
-                    self.draw_rounded_rect(W - 62, 306, 50, 108, 16, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
-                    self.draw_text(">", W - 37, 332, self.font_lg, C_CYAN, align="center")
-                    self.draw_text(f"+{rem_right}", W - 37, 372, self.font_sm, C_MUTED, align="center")
+                    self.draw_rounded_rect(W - 36, 338, 26, 42, 13, (16, 20, 32, 185), border_color=C_BORDER, border_thickness=1)
+                    self.draw_text(">", W - 23, 348, self.font_md, C_CYAN, align="center")
 
                 for i in vis_indices:
                     item = self.items[i]

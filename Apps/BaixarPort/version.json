@@ -1,6 +1,6 @@
 {
   "app": "BaixarPort",
-  "version": "1.1.2",
-  "build": 4,
-  "changelog": "Capas direto do grupo do Telegram (arquivo + capa em seguida, com fallback web) e creditos no topo."
+  "version": "1.1.3",
+  "build": 5,
+  "changelog": "Melhora busca de capas do Telegram (Six Gun e outros) e setas discretas no carrossel."
 }
