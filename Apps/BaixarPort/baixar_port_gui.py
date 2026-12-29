@@ -2537,15 +2537,24 @@ class AppGUI:
                 self.app_update_status = "Verificando atualizacao do app..."
         threading.Thread(target=self._bg_check_app_update, args=(manual,), daemon=True).start()
 
+    @staticmethod
+    def _urlopen_github(url, timeout=15):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            return urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX)
+        except Exception:
+            return urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
+
     def _bg_check_app_update(self, manual=False):
         try:
             url = f"{UPDATE_REPO_RAW}/version.json?t={int(time.time())}"
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=10, context=SSL_CTX) as resp:
+            print(f"[UPDATE] Checking {url}...", flush=True)
+            with self._urlopen_github(url, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8", "ignore"))
             r_ver = str(data.get("version") or "").strip()
             r_bld = int(data.get("build") or 0)
             r_chg = str(data.get("changelog") or "").strip()
+            print(f"[UPDATE] Local v{APP_VERSION} (build {APP_BUILD}) | Remote v{r_ver} (build {r_bld})", flush=True)
             with self.lock:
                 self.app_update_checking = False
                 if r_bld > APP_BUILD or (r_ver and r_ver != APP_VERSION and r_bld >= APP_BUILD):
@@ -2555,11 +2564,14 @@ class AppGUI:
                         "changelog": r_chg,
                     }
                     self.app_update_status = f"Nova versao v{self.app_update_info['version']} (build {r_bld}) disponivel!"
+                    if self.state == "HOME" and not self.just_updated_banner:
+                        self.state = "UPDATE_PROMPT"
                 else:
                     self.app_update_info = None
                     if manual:
                         self.app_update_status = f"Voce ja esta na versao mais recente (v{APP_VERSION})."
         except Exception as e:
+            print(f"[UPDATE] Check failed: {e}", flush=True)
             with self.lock:
                 self.app_update_checking = False
                 if manual:
@@ -2581,8 +2593,7 @@ class AppGUI:
             os.makedirs(upd_tmp, exist_ok=True)
             ts = int(time.time())
             if not info:
-                req_v = urllib.request.Request(f"{UPDATE_REPO_RAW}/version.json?t={ts}", headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req_v, timeout=12, context=SSL_CTX) as resp_v:
+                with self._urlopen_github(f"{UPDATE_REPO_RAW}/version.json?t={ts}", timeout=12) as resp_v:
                     vdata = json.loads(resp_v.read().decode("utf-8", "ignore"))
                 info = {
                     "version": str(vdata.get("version") or APP_VERSION),
@@ -2597,8 +2608,7 @@ class AppGUI:
                     self.progress_pct = ((idx_f - 1) / total_f) * 85.0
                     self.progress_detail = f"Baixando {fname} ({idx_f}/{total_f})..."
                 url = f"{UPDATE_REPO_RAW}/{fname}?t={ts}"
-                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=25, context=SSL_CTX) as resp:
+                with self._urlopen_github(url, timeout=25) as resp:
                     raw = resp.read()
                 if not raw:
                     raise RuntimeError(f"Arquivo vazio: {fname}")
@@ -3421,6 +3431,12 @@ class AppGUI:
             if act == "B":
                 self.cancel_install()
 
+        elif self.state == "UPDATE_PROMPT":
+            if act in ("A", "START"):
+                self.start_app_update()
+            elif act == "B":
+                self.state = "HOME"
+
         elif self.state == "APP_UPDATE":
             if act == "B" and not self.progress_pct:
                 self.state = "HOME"
@@ -3844,6 +3860,20 @@ class AppGUI:
             self.draw_text(detail, 548, 322, self.font_sm, C_MUTED, max_w=654)
             self.draw_rounded_rect(548, 386, 260, 50, 14, C_CARD, border_color=C_BORDER, border_thickness=1)
             self.draw_text("[B] Cancelar Download", 678, 400, self.font_md, C_TEXT, align="center")
+
+        elif self.state == "UPDATE_PROMPT":
+            info = self.app_update_info or {}
+            ver = info.get("version", "?")
+            bld = info.get("build", "?")
+            chg = info.get("changelog") or "Novas melhorias e correcoes disponiveis."
+            self.draw_rounded_rect(180, 170, 920, 360, 20, C_PANEL, border_color=C_YELLOW, border_thickness=2, shadow=True)
+            self.draw_text("Nova Atualizacao Disponivel!", W // 2, 206, self.font_lg, C_YELLOW, align="center")
+            self.draw_text(f"Versao atual: v{APP_VERSION} (build {APP_BUILD})   ->   Nova: v{ver} (build {bld})", W // 2, 254, self.font_md, C_TEXT, align="center")
+            self.draw_text_wrapped(chg, 230, 304, self.font_sm, C_MUTED, max_w=820, max_lines=3, line_h=24)
+            self.draw_rounded_rect(310, 424, 320, 56, 14, C_CYAN, border_color=C_TEXT, border_thickness=1)
+            self.draw_text("[A] Atualizar Agora", 470, 441, self.font_md, (12, 15, 22, 255), align="center")
+            self.draw_rounded_rect(660, 424, 290, 56, 14, C_CARD, border_color=C_BORDER, border_thickness=1)
+            self.draw_text("[B] Mais Tarde", 805, 441, self.font_md, C_TEXT, align="center")
 
         elif self.state == "APP_UPDATE":
             self.draw_rounded_rect(220, 200, 840, 280, 20, C_PANEL, border_color=C_CYAN, border_thickness=2, shadow=True)
