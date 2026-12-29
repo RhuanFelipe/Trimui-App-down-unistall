@@ -57,8 +57,8 @@ if not os.path.isfile(FONT_PATH):
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64)"
 W, H = 1280, 720
-APP_VERSION = "1.1.1"
-APP_BUILD = 3
+APP_VERSION = "1.1.2"
+APP_BUILD = 4
 UPDATE_REPO_RAW = "https://raw.githubusercontent.com/RhuanFelipe/Trimui-App-down-unistall/main/Apps/BaixarPort"
 UPDATE_FILES = ("baixar_port_gui.py", "baixar_port.py", "config.json", "version.json", "launch.sh", "run.sh")
 JUST_UPDATED_PATH = os.path.join(APP_DIR, ".just_updated")
@@ -454,9 +454,119 @@ def _merge_tg_groups(groups, items_list):
             "date_ts": latest_ts,
             "caption": combined_caption,
             "is_update": detect_update_item(raw_name, combined_caption),
+            "tg_cover_msg_id": grp.get("cover_msg_id"),
+            "tg_cover_chat": grp.get("chat"),
         })
     items.sort(key=lambda x: (-x.get("date_ts", 0.0), -x.get("tg_msg_id", 0)))
     return items
+
+
+def _is_tg_image_msg(msg):
+    if getattr(msg, "photo", None) is not None:
+        return True
+    doc = getattr(msg, "document", None)
+    fobj = getattr(msg, "file", None)
+    if doc and fobj:
+        mime = str(getattr(doc, "mime_type", "") or "").lower()
+        fname = str(getattr(fobj, "name", "") or "").lower()
+        if mime.startswith("image/") or re.search(r"\.(jpg|jpeg|png|webp)$", fname):
+            return True
+    return False
+
+
+def _attach_tg_covers(raw_msgs, groups):
+    if not raw_msgs or not groups:
+        return
+    ordered = sorted(raw_msgs, key=lambda m: m.id)
+    arc_msg_ids = {}
+    img_msgs = []
+    for msg in ordered:
+        if _is_tg_image_msg(msg):
+            img_msgs.append(msg)
+        elif getattr(msg, "document", None) and getattr(msg, "file", None):
+            fname = msg.file.name or ""
+            gkey, _, _, _ = split_multipart_name(fname)
+            if gkey:
+                arc_msg_ids[msg.id] = gkey
+
+    all_arc_ids = sorted(arc_msg_ids.keys())
+    used_imgs = set()
+
+    def _has_other_archive_between(id_a, id_b, own_gkey):
+        lo, hi = min(id_a, id_b), max(id_a, id_b)
+        for aid in all_arc_ids:
+            if lo < aid < hi and arc_msg_ids[aid] != own_gkey:
+                return True
+        return False
+
+    for gkey, grp in groups.items():
+        if grp.get("cover_msg_id"):
+            continue
+        parts = grp.get("parts") or []
+        if not parts:
+            continue
+        min_pid = min(p["tg_msg_id"] for p in parts)
+        max_pid = max(p["tg_msg_id"] for p in parts)
+        ref_ts = max(p.get("date_ts", 0.0) for p in parts)
+
+        arc_grouped = set()
+        arc_senders = set()
+        for msg in ordered:
+            if arc_msg_ids.get(msg.id) == gkey:
+                if getattr(msg, "grouped_id", None):
+                    arc_grouped.add(msg.grouped_id)
+                if getattr(msg, "sender_id", None) is not None:
+                    arc_senders.add(msg.sender_id)
+
+        best_img = None
+        # 1. Same grouped album
+        if arc_grouped:
+            for im in img_msgs:
+                if im.id not in used_imgs and getattr(im, "grouped_id", None) in arc_grouped:
+                    best_img = im
+                    break
+
+        # 2. Image posted right after the .rar/.zip/.7z (primary pattern in group)
+        if best_img is None:
+            cands_after = []
+            for im in img_msgs:
+                if im.id in used_imgs or im.id <= max_pid:
+                    continue
+                if im.id - max_pid > 15:
+                    break
+                if _has_other_archive_between(max_pid, im.id, gkey):
+                    continue
+                im_ts = im.date.timestamp() if getattr(im, "date", None) else ref_ts
+                if abs(im_ts - ref_ts) > 300:
+                    continue
+                same_sender = 0 if (not arc_senders or getattr(im, "sender_id", None) in arc_senders) else 1
+                cands_after.append((same_sender, im.id - max_pid, im))
+            if cands_after:
+                cands_after.sort(key=lambda x: (x[0], x[1]))
+                best_img = cands_after[0][2]
+
+        # 3. Fallback: image posted right before the archive
+        if best_img is None:
+            cands_before = []
+            for im in img_msgs:
+                if im.id in used_imgs or im.id >= min_pid:
+                    continue
+                if min_pid - im.id > 5:
+                    continue
+                if _has_other_archive_between(im.id, min_pid, gkey):
+                    continue
+                im_ts = im.date.timestamp() if getattr(im, "date", None) else ref_ts
+                if abs(ref_ts - im_ts) > 180:
+                    continue
+                same_sender = 0 if (not arc_senders or getattr(im, "sender_id", None) in arc_senders) else 1
+                cands_before.append((same_sender, min_pid - im.id, im))
+            if cands_before:
+                cands_before.sort(key=lambda x: (x[0], x[1]))
+                best_img = cands_before[0][2]
+
+        if best_img is not None:
+            used_imgs.add(best_img.id)
+            grp["cover_msg_id"] = best_img.id
 
 
 def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offset_id=0, msg_limit=TG_PAGE_MSGS, existing_groups=None):
@@ -480,12 +590,14 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
 
             scanned = 0
             min_msg_id = 0
+            raw_msgs = []
 
             def _process_tg_msg(msg):
                 nonlocal scanned, min_msg_id
                 scanned += 1
                 if min_msg_id == 0 or msg.id < min_msg_id:
                     min_msg_id = msg.id
+                raw_msgs.append(msg)
                 if not getattr(msg, "document", None) or not getattr(msg, "file", None):
                     return
                 if msg.id in seen_ids:
@@ -540,20 +652,38 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
                         used_topic_search = True
                         for m in msgs:
                             _process_tg_msg(m)
+                        try:
+                            res_p = await client(functions.messages.SearchRequest(
+                                peer=peer,
+                                q="",
+                                filter=types.InputMessagesFilterPhotos(),
+                                min_date=None,
+                                max_date=None,
+                                offset_id=offset_id,
+                                add_offset=0,
+                                limit=min(100, max(msg_limit, 60)),
+                                max_id=0,
+                                min_id=0,
+                                hash=0,
+                                top_msg_id=topic_id,
+                            ))
+                            for pm in (getattr(res_p, "messages", None) or []):
+                                raw_msgs.append(pm)
+                        except Exception:
+                            pass
                 except Exception:
                     used_topic_search = False
 
             if not used_topic_search:
-                iter_kwargs = {"limit": msg_limit, "offset_id": offset_id}
+                iter_kwargs = {"limit": max(msg_limit, 120), "offset_id": offset_id}
                 if topic_id is not None:
                     iter_kwargs["reply_to"] = topic_id
                     iter_kwargs["limit"] = max(msg_limit, 200)
-                else:
-                    iter_kwargs["filter"] = types.InputMessagesFilterDocument()
                 async for msg in client.iter_messages(peer, **iter_kwargs):
                     _process_tg_msg(msg)
 
-            eff_limit = min(100, max(msg_limit, 60)) if used_topic_search else (max(msg_limit, 200) if topic_id is not None else msg_limit)
+            _attach_tg_covers(raw_msgs, groups)
+            eff_limit = min(100, max(msg_limit, 60)) if used_topic_search else (max(msg_limit, 200) if topic_id is not None else max(msg_limit, 120))
             has_more = (scanned >= eff_limit and min_msg_id > 1)
             items = _merge_tg_groups(groups, None)
             return items, groups, min_msg_id, has_more
@@ -1026,6 +1156,50 @@ def _fetch_wiki_cover(q, rem_timeout):
     return None
 
 
+_TG_COVER_LOCK = threading.Lock()
+
+
+def _download_telegram_cover(chat_target, msg_id, out_path):
+    async def _run():
+        asyncio.get_running_loop().time = time.time
+        client = _create_telegram_client(quiet=True)
+        await client.connect()
+        try:
+            if not await client.is_user_authorized():
+                return None
+            base_chat, _ = parse_tg_chat_target(chat_target)
+            peer = await _resolve_tg_peer(client, base_chat)
+            msg = await client.get_messages(peer, ids=int(msg_id))
+            if not msg or not _is_tg_image_msg(msg):
+                return None
+            tmp_p = out_path + ".tg_tmp"
+            res = await client.download_media(msg, file=tmp_p)
+            if res and os.path.isfile(res) and os.path.getsize(res) > 500:
+                if res.lower().endswith(".webp"):
+                    try:
+                        from PIL import Image
+                        im = Image.open(res).convert("RGB")
+                        im.save(out_path, format="JPEG", quality=88)
+                        os.remove(res)
+                        return out_path
+                    except Exception:
+                        pass
+                if res != out_path:
+                    shutil.move(res, out_path)
+                return out_path
+        except Exception:
+            pass
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        return None
+
+    with _TG_COVER_LOCK:
+        return asyncio.run(_run())
+
+
 def fetch_cover_for_item(item, max_seconds=10.0):
     os.makedirs(COVERS_DIR, exist_ok=True)
     cache_key = item.get("game") or item["id"]
@@ -1037,6 +1211,18 @@ def fetch_cover_for_item(item, max_seconds=10.0):
     out_path = os.path.join(COVERS_DIR, f"{item['id']}.jpg")
     if os.path.isfile(out_path) and os.path.getsize(out_path) > 500:
         return out_path
+
+    if item.get("tg_cover_msg_id") and has_telegram_session():
+        try:
+            tg_cov = _download_telegram_cover(
+                item.get("tg_cover_chat") or item.get("tg_chat") or "me",
+                item["tg_cover_msg_id"],
+                out_path,
+            )
+            if tg_cov and os.path.isfile(tg_cov) and os.path.getsize(tg_cov) > 500:
+                return tg_cov
+        except Exception:
+            pass
 
     cov_data = item.get("cover_data") or ""
     if cov_data.startswith("data:image/"):
@@ -3512,7 +3698,7 @@ class AppGUI:
         if self.app_update_info:
             self.draw_rounded_rect(304, 17, 178, 22, 11, (56, 42, 14, 255), border_color=C_YELLOW, border_thickness=1)
             self.draw_text(f"Nova v{self.app_update_info['version']} [L1]", 393, 19, self.font_sm, C_YELLOW, align="center")
-        self.draw_text("Jogos  •  Ports  •  Atualizacoes", 78, 40, self.font_sm, C_MUTED)
+        self.draw_text("Jogos  •  Ports  •  Por Rhuan Felipe (@rhuanfelipee)", 78, 40, self.font_sm, C_MUTED)
 
         # Right Telemetry (SD, Wi-Fi, Battery, Clock)
         self.draw_rounded_rect(820, 19, 130, 30, 8, C_CARD, border_color=C_BORDER, border_thickness=1)
