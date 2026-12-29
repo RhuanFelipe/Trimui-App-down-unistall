@@ -1,6 +1,6 @@
 {
   "app": "BaixarPort",
-  "version": "1.1.0",
-  "build": 2,
-  "changelog": "Catalogo por mais recentes, busca global (Site + Telegram), grupo #194 padrao e atualizador no app."
+  "version": "1.1.1",
+  "build": 3,
+  "changelog": "Grupo #194 exclusivo na aba Telegram/Fontes (sem Site na lista) e listagem dos ports mais novos do topico."
 }

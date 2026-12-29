@@ -57,8 +57,8 @@ if not os.path.isfile(FONT_PATH):
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64)"
 W, H = 1280, 720
-APP_VERSION = "1.1.0"
-APP_BUILD = 2
+APP_VERSION = "1.1.1"
+APP_BUILD = 3
 UPDATE_REPO_RAW = "https://raw.githubusercontent.com/RhuanFelipe/Trimui-App-down-unistall/main/Apps/BaixarPort"
 UPDATE_FILES = ("baixar_port_gui.py", "baixar_port.py", "config.json", "version.json", "launch.sh", "run.sh")
 JUST_UPDATED_PATH = os.path.join(APP_DIR, ".just_updated")
@@ -476,23 +476,24 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
                 for p in grp["parts"]:
                     seen_ids.add(p["tg_msg_id"])
 
+            from telethon.tl import functions, types
+
             scanned = 0
             min_msg_id = 0
-            iter_kwargs = {"limit": msg_limit, "offset_id": offset_id}
-            if topic_id is not None:
-                iter_kwargs["reply_to"] = topic_id
-            async for msg in client.iter_messages(peer, **iter_kwargs):
+
+            def _process_tg_msg(msg):
+                nonlocal scanned, min_msg_id
                 scanned += 1
                 if min_msg_id == 0 or msg.id < min_msg_id:
                     min_msg_id = msg.id
-                if not msg.document or not msg.file:
-                    continue
+                if not getattr(msg, "document", None) or not getattr(msg, "file", None):
+                    return
                 if msg.id in seen_ids:
-                    continue
+                    return
                 name = msg.file.name or ""
                 gkey, pnum, canon_name, ext_badge = split_multipart_name(name)
                 if not gkey:
-                    continue
+                    return
                 seen_ids.add(msg.id)
                 sz = msg.file.size or 0
                 dt_str = msg.date.strftime("%d/%m/%Y") if msg.date else "-"
@@ -517,7 +518,43 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
                     }
                 groups[gkey]["parts"].append(part_entry)
 
-            has_more = (scanned >= msg_limit and min_msg_id > 1)
+            used_topic_search = False
+            if topic_id is not None:
+                try:
+                    res = await client(functions.messages.SearchRequest(
+                        peer=peer,
+                        q="",
+                        filter=types.InputMessagesFilterDocument(),
+                        min_date=None,
+                        max_date=None,
+                        offset_id=offset_id,
+                        add_offset=0,
+                        limit=min(100, max(msg_limit, 60)),
+                        max_id=0,
+                        min_id=0,
+                        hash=0,
+                        top_msg_id=topic_id,
+                    ))
+                    msgs = getattr(res, "messages", None) or []
+                    if msgs or offset_id > 0:
+                        used_topic_search = True
+                        for m in msgs:
+                            _process_tg_msg(m)
+                except Exception:
+                    used_topic_search = False
+
+            if not used_topic_search:
+                iter_kwargs = {"limit": msg_limit, "offset_id": offset_id}
+                if topic_id is not None:
+                    iter_kwargs["reply_to"] = topic_id
+                    iter_kwargs["limit"] = max(msg_limit, 200)
+                else:
+                    iter_kwargs["filter"] = types.InputMessagesFilterDocument()
+                async for msg in client.iter_messages(peer, **iter_kwargs):
+                    _process_tg_msg(msg)
+
+            eff_limit = min(100, max(msg_limit, 60)) if used_topic_search else (max(msg_limit, 200) if topic_id is not None else msg_limit)
+            has_more = (scanned >= eff_limit and min_msg_id > 1)
             items = _merge_tg_groups(groups, None)
             return items, groups, min_msg_id, has_more
         finally:
@@ -2121,10 +2158,18 @@ class AppGUI:
         self.source_input = ""
         self.source_error = ""
 
+        self.site_source = {
+            "id": "mc_store",
+            "kind": "mc_store",
+            "chat": None,
+            "label": "Pelo Site (Catalogo)",
+            "removable": False,
+        }
         self.custom_sources = load_custom_tg_sources()
         self.custom_drive_sources = load_custom_drive_sources()
         self.sources = self._build_sources_list()
         self.source_idx = 0
+        self.active_source = self.sources[0] if self.sources else dict(self.site_source)
         self.source_menu_idx = 0
         self.source_cache = {}
         self.loading_more = False
@@ -2598,13 +2643,7 @@ class AppGUI:
                 self.error_msg = f"Falha ao atualizar aplicativo: {e}"
 
     def _build_sources_list(self):
-        srcs = [{
-            "id": "mc_store",
-            "kind": "mc_store",
-            "chat": None,
-            "label": "Pelo Site (Catalogo)",
-            "removable": False,
-        }]
+        srcs = []
         if has_telegram_session():
             pri_194 = []
             others = []
@@ -2655,17 +2694,26 @@ class AppGUI:
         return srcs
 
     def current_source(self):
+        if self.active_source:
+            return self.active_source
         if not self.sources:
             self.sources = self._build_sources_list()
         if not self.sources:
-            return None
+            return dict(self.site_source)
         if self.source_idx >= len(self.sources):
             self.source_idx = 0
         return self.sources[self.source_idx]
 
+    def select_site(self, force_refresh=False):
+        self.active_source = dict(self.site_source)
+        self.search_query = ""
+        self.loading_more = False
+        self.start_fetch_list(force_refresh=force_refresh)
+
     def select_source(self, s_idx, force_refresh=False):
         if 0 <= s_idx < len(self.sources):
             self.source_idx = s_idx
+            self.active_source = dict(self.sources[s_idx])
         self.search_query = ""
         self.loading_more = False
         self.start_fetch_list(force_refresh=force_refresh)
@@ -2805,7 +2853,7 @@ class AppGUI:
                 has_more = True
                 items = []
                 batches = 0
-                while has_more and batches < 3 and not items:
+                while has_more and batches < 4 and len(items) < 15:
                     items, groups, min_id, has_more = fetch_telegram_files(
                         chat_target=src["chat"],
                         source_label=src["label"],
@@ -3158,7 +3206,7 @@ class AppGUI:
                 self.home_idx = 1 - self.home_idx
             elif act in ("A", "START"):
                 if self.home_idx == 0:
-                    self.select_source(0)
+                    self.select_site()
                 else:
                     tg_idx = self._get_default_telegram_source_idx()
                     if tg_idx is not None:
@@ -3858,9 +3906,7 @@ class AppGUI:
                     self.draw_text("+ Adicionar pelo Google Drive (link ou ID da pasta)", 204, ry + 15, self.font_md, C_TEXT, max_w=870)
                 else:
                     s_obj = self.sources[s_i - 2]
-                    if s_obj["kind"] == "mc_store":
-                        kind_tag, tag_col = "SITE", C_ACCENT_SOFT
-                    elif s_obj["kind"] == "drive":
+                    if s_obj["kind"] == "drive":
                         kind_tag, tag_col = "DRIVE", C_YELLOW
                     elif s_obj["chat"] == "me":
                         kind_tag, tag_col = "SALVOS", C_CYAN_DARK
@@ -3869,13 +3915,14 @@ class AppGUI:
                     self.draw_rounded_rect(196, ry + 12, 86, 30, 10, tag_col)
                     self.draw_text(kind_tag, 239, ry + 18, self.font_sm, C_TEXT, align="center")
                     self.draw_text(s_obj["label"], 298, ry + 15, self.font_md, C_TEXT, max_w=490)
+                    is_cur_src = (src and src.get("id") == s_obj["id"])
                     tags = []
-                    if (s_i - 2) == self.source_idx:
+                    if is_cur_src:
                         tags.append("ATIVO")
                     if s_obj.get("removable"):
                         tags.append("[Y] Remover")
                     if tags:
-                        self.draw_text("  •  ".join(tags), 1076, ry + 18, self.font_sm, C_GREEN if (s_i - 2) == self.source_idx else C_MUTED, align="right")
+                        self.draw_text("  •  ".join(tags), 1076, ry + 18, self.font_sm, C_GREEN if is_cur_src else C_MUTED, align="right")
 
         elif self.state == "SEARCH":
             is_add_src = (self.kb_mode == "ADD_SOURCE")
