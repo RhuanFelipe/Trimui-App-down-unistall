@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 import asyncio
+import base64
 import faulthandler
 import glob
 try:
     import fcntl
 except ImportError:
     fcntl = None
+import hashlib
 import html
 import json
 import logging
@@ -29,8 +31,6 @@ faulthandler.enable()
 import sdl2
 import sdl2.ext
 
-DRIVE_FOLDER_ID = "1MQfg2nV8Dctg6suejbnNL9vKwfzPwBju"
-DRIVE_FOLDER_URL = f"https://drive.google.com/drive/folders/{DRIVE_FOLDER_ID}"
 SD_ROOT = "/mnt/SDCARD"
 APP_DIR = os.path.join(SD_ROOT, "Apps", "BaixarPort")
 LIBS_DIR = os.path.join(APP_DIR, "libs")
@@ -38,6 +38,12 @@ if os.path.isdir(LIBS_DIR) and LIBS_DIR not in sys.path:
     sys.path.insert(0, LIBS_DIR)
 TG_CONFIG_PATH = os.path.join(APP_DIR, "telegram_config.json")
 TG_SOURCES_PATH = os.path.join(APP_DIR, "telegram_sources.json")
+DRIVE_SOURCES_PATH = os.path.join(APP_DIR, "drive_sources.json")
+MC_STORE_ENDPOINT = "https://zzggbdfcndfwdunphupw.supabase.co/functions/v1/mc-store"
+MC_ADMIN_ENDPOINT = "https://zzggbdfcndfwdunphupw.supabase.co/functions/v1/mc-admin"
+MC_STORE_KEY_PATH = os.path.join(APP_DIR, "trimui-store.key")
+MC_ADMIN_KEY_PATH = os.path.join(APP_DIR, "trimui-admin.key")
+GOFILE_KEY_PATH = os.path.join(APP_DIR, "gofile.key")
 TG_PAGE_MSGS = 60
 COVERS_DIR = os.path.join(APP_DIR, "covers")
 TMP_ROOT = os.path.join(SD_ROOT, "Data", "ports", "_baixarport_tmp")
@@ -48,6 +54,8 @@ if not os.path.isfile(FONT_PATH):
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64)"
 W, H = 1280, 720
+APP_VERSION = "1.0.0"
+APP_BUILD = 1
 
 TITLE_OVERRIDES = {
     "berserkboy": "Berserk Boy",
@@ -66,23 +74,25 @@ TITLE_OVERRIDES = {
     "wario land": "Wario Land: Shake It!",
 }
 
-# Colors (R, G, B, A) - Modern Dark Slate Theme
-C_BG = (11, 14, 20, 255)
-C_PANEL = (20, 25, 36, 255)
-C_CARD = (24, 30, 44, 255)
-C_CARD_SEL = (32, 42, 64, 255)
-C_BORDER = (44, 54, 76, 255)
-C_SHADOW = (4, 6, 10, 120)
-C_TOPBAR = (16, 20, 30, 255)
-C_ACCENT = (56, 132, 255, 255)
-C_ACCENT_SOFT = (30, 58, 108, 255)
+# Colors (R, G, B, A) - Trimui Hub Neon Dark Theme
+C_BG = (10, 12, 20, 255)
+C_PANEL = (18, 22, 36, 255)
+C_CARD = (22, 27, 44, 255)
+C_CARD_SEL = (32, 38, 62, 255)
+C_BORDER = (52, 62, 92, 255)
+C_SHADOW = (4, 6, 12, 140)
+C_TOPBAR = (14, 17, 28, 220)
+C_ACCENT = (168, 85, 247, 255)
+C_ACCENT_SOFT = (54, 28, 88, 255)
+C_CYAN = (34, 211, 238, 255)
+C_CYAN_DARK = (16, 62, 82, 255)
 C_GREEN = (34, 197, 94, 255)
 C_GREEN_DARK = (20, 74, 44, 255)
 C_RED = (232, 68, 64, 255)
 C_YELLOW = (245, 180, 45, 255)
-C_TEXT = (244, 247, 252, 255)
-C_MUTED = (146, 158, 178, 255)
-C_BADGE = (36, 44, 62, 255)
+C_TEXT = (244, 247, 255, 255)
+C_MUTED = (148, 160, 188, 255)
+C_BADGE = (34, 42, 64, 255)
 CARD_PALETTE = [
     (28, 58, 108, 255),
     (26, 78, 68, 255),
@@ -298,6 +308,46 @@ def save_custom_tg_sources(entries):
         json.dump(clean, f, indent=2, ensure_ascii=False)
 
 
+def load_custom_drive_sources():
+    if not os.path.isfile(DRIVE_SOURCES_PATH):
+        return []
+    try:
+        with open(DRIVE_SOURCES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        out = []
+        for entry in data:
+            if isinstance(entry, dict) and entry.get("folder_id"):
+                fid = str(entry["folder_id"]).strip()
+                label = str(entry.get("label") or f"Drive ({fid[:8]})").strip()
+                out.append({"label": label, "folder_id": fid})
+        return out
+    except Exception:
+        return []
+
+
+def save_custom_drive_sources(entries):
+    clean = [{"label": e["label"], "folder_id": e["folder_id"]} for e in entries]
+    with open(DRIVE_SOURCES_PATH, "w", encoding="utf-8") as f:
+        json.dump(clean, f, indent=2, ensure_ascii=False)
+
+
+def normalize_drive_folder_input(raw_text):
+    txt = (raw_text or "").strip()
+    if not txt:
+        return None, ""
+    m = re.search(r"/folders/([a-zA-Z0-9_-]{15,80})", txt)
+    if not m:
+        m = re.search(r"[?&]id=([a-zA-Z0-9_-]{15,80})", txt)
+    if m:
+        fid = m.group(1)
+        return fid, f"Drive ({fid[:8]}...)"
+    if re.fullmatch(r"[a-zA-Z0-9_-]{15,80}", txt):
+        return txt, f"Drive ({txt[:8]}...)"
+    return None, ""
+
+
 def parse_tg_chat_target(chat_target):
     if chat_target in (None, "", "me"):
         return "me", None
@@ -470,6 +520,134 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
     return asyncio.run(_run())
 
 
+def search_all_telegram_sources(tg_sources, query, max_per_source=250):
+    q_low = (query or "").strip().lower()
+    if not q_low or not tg_sources:
+        return []
+
+    async def _run():
+        asyncio.get_running_loop().time = time.time
+        client = _create_telegram_client()
+        await client.connect()
+        try:
+            if not await client.is_user_authorized():
+                return []
+            from telethon.tl import functions, types
+
+            all_items = []
+            for src in tg_sources:
+                chat_target = src["chat"]
+                source_label = src["label"]
+                try:
+                    base_chat, topic_id = parse_tg_chat_target(chat_target)
+                    peer = await _resolve_tg_peer(client, base_chat)
+                except Exception:
+                    continue
+
+                groups = {}
+                seen_ids = set()
+
+                def _collect_msg(msg):
+                    if not msg or not getattr(msg, "document", None) or not getattr(msg, "file", None):
+                        return
+                    if msg.id in seen_ids:
+                        return
+                    name = msg.file.name or ""
+                    gkey, pnum, canon_name, ext_badge = split_multipart_name(name)
+                    if not gkey:
+                        return
+                    seen_ids.add(msg.id)
+                    sz = msg.file.size or 0
+                    dt_str = msg.date.strftime("%d/%m/%Y") if msg.date else "-"
+                    dt_ts = msg.date.timestamp() if msg.date else 0.0
+                    msg_text = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
+                    part_entry = {
+                        "tg_msg_id": msg.id,
+                        "name": name,
+                        "size": sz,
+                        "part_num": pnum,
+                        "date_str": dt_str,
+                        "date_ts": dt_ts,
+                        "caption": msg_text,
+                    }
+                    if gkey not in groups:
+                        groups[gkey] = {
+                            "canon_name": canon_name,
+                            "ext": ext_badge,
+                            "chat": chat_target,
+                            "source_label": source_label,
+                            "parts": [],
+                        }
+                    groups[gkey]["parts"].append(part_entry)
+
+                if topic_id is not None:
+                    used_fallback = False
+                    offset_id = 0
+                    collected = 0
+                    while collected < max_per_source:
+                        try:
+                            res = await client(functions.messages.SearchRequest(
+                                peer=peer,
+                                q=query,
+                                filter=types.InputMessagesFilterDocument(),
+                                min_date=None,
+                                max_date=None,
+                                offset_id=offset_id,
+                                add_offset=0,
+                                limit=100,
+                                max_id=0,
+                                min_id=0,
+                                hash=0,
+                                top_msg_id=topic_id,
+                            ))
+                            msgs = getattr(res, "messages", None) or []
+                        except Exception:
+                            used_fallback = True
+                            break
+                        if not msgs:
+                            break
+                        for m in msgs:
+                            _collect_msg(m)
+                        collected += len(msgs)
+                        last_id = getattr(msgs[-1], "id", 0)
+                        if len(msgs) < 100 or not last_id or last_id == offset_id:
+                            break
+                        offset_id = last_id
+
+                    if used_fallback:
+                        try:
+                            async for msg in client.iter_messages(peer, reply_to=topic_id, limit=400):
+                                _collect_msg(msg)
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        async for msg in client.iter_messages(
+                            peer,
+                            search=query,
+                            filter=types.InputMessagesFilterDocument(),
+                            limit=max_per_source,
+                        ):
+                            _collect_msg(msg)
+                    except Exception:
+                        pass
+
+                merged = _merge_tg_groups(groups, None)
+                for it in merged:
+                    if (
+                        q_low in it["title"].lower()
+                        or q_low in it["name"].lower()
+                        or q_low in it.get("caption", "").lower()
+                    ):
+                        all_items.append(it)
+
+            return all_items
+        finally:
+            await client.disconnect()
+
+    return asyncio.run(_run())
+
+
 def fetch_drive_entries(folder_id):
     url = f"https://drive.google.com/drive/folders/{folder_id}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -481,8 +659,8 @@ def fetch_drive_entries(folder_id):
     return re.findall(pattern, unesc)
 
 
-def fetch_drive_files():
-    matches = fetch_drive_entries(DRIVE_FOLDER_ID)
+def fetch_drive_files(folder_id):
+    matches = fetch_drive_entries(folder_id)
     seen = set()
     items = []
     for fid, raw_name, mime in matches:
@@ -503,7 +681,139 @@ def fetch_drive_files():
             "is_update": detect_update_item(name, ""),
         })
 
-    items.sort(key=lambda x: x["title"].lower())
+    items.sort(key=lambda x: (-float(x.get("added") or 0), (x.get("title") or "").lower()))
+    return items
+
+
+def read_secret_key(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def has_mc_store_key():
+    return len(read_secret_key(MC_STORE_KEY_PATH)) == 64 or len(read_secret_key(MC_ADMIN_KEY_PATH)) == 64
+
+
+def get_battery_pct():
+    for base in (
+        "/sys/class/power_supply/axp2202-battery",
+        "/sys/class/power_supply/battery",
+        "/sys/class/power_supply/BAT0",
+    ):
+        cap_p = os.path.join(base, "capacity")
+        if os.path.isfile(cap_p):
+            try:
+                with open(cap_p, "r", encoding="utf-8") as f:
+                    return max(0, min(100, int(f.read().strip())))
+            except Exception:
+                pass
+    return None
+
+
+def is_wifi_connected():
+    for iface in ("wlan0", "wlan1"):
+        st_p = f"/sys/class/net/{iface}/operstate"
+        if os.path.isfile(st_p):
+            try:
+                with open(st_p, "r", encoding="utf-8") as f:
+                    if f.read().strip().lower() == "up":
+                        return True
+            except Exception:
+                pass
+    return False
+
+
+def fetch_mc_store_items():
+    store_key = read_secret_key(MC_STORE_KEY_PATH)
+    admin_key = read_secret_key(MC_ADMIN_KEY_PATH)
+    if len(store_key) == 64:
+        req = urllib.request.Request(
+            MC_STORE_ENDPOINT,
+            headers={"User-Agent": USER_AGENT, "x-store": store_key},
+        )
+        using_admin = False
+    elif len(admin_key) == 64:
+        req = urllib.request.Request(
+            MC_ADMIN_ENDPOINT,
+            data=json.dumps({"action": "list"}).encode("utf-8"),
+            method="POST",
+            headers={
+                "User-Agent": USER_AGENT,
+                "Content-Type": "application/json",
+                "x-admin": admin_key,
+            },
+        )
+        using_admin = True
+    else:
+        raise RuntimeError("Chave do site ausente ou invalida (trimui-admin.key ou trimui-store.key em Apps/BaixarPort/).")
+
+    with urllib.request.urlopen(req, timeout=25, context=SSL_CTX) as resp:
+        raw = resp.read().decode("utf-8", "ignore")
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise RuntimeError("Resposta invalida do catalogo do site.")
+
+    allowed_platforms = {"trimui", "trimui smart pro", "crossmix", "crossmixos", "portmaster", "trimui brick"}
+    items = []
+    for row in data:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        fname = str(row.get("filename") or row.get("name") or "").strip()
+        platform = str(row.get("platform") or "TrimUI Smart Pro").strip()
+        direct = str(row.get("direct") or "").strip()
+        dl_url = str(row.get("url") or "").strip()
+        if using_admin:
+            if row.get("enabled") is False:
+                continue
+            if not direct and not dl_url:
+                continue
+            if platform.lower() not in allowed_platforms:
+                continue
+            if re.search(r"knulli|batocera|muos", fname, re.I):
+                continue
+        kind = str(row.get("kind") or "Port").strip()
+        version = str(row.get("version") or "1.0").strip()
+        notes = str(row.get("notes") or "").strip()
+        desc = str(row.get("description") or "").strip()
+        caption = desc or notes
+        try:
+            n_bytes = int(row.get("bytes") or 0)
+        except Exception:
+            n_bytes = 0
+        try:
+            added_ts = float(row.get("added") or 0)
+        except Exception:
+            added_ts = 0.0
+        date_str = time.strftime("%d/%m/%Y", time.localtime(added_ts)) if added_ts > 0 else "Site"
+        is_upd = kind.lower() not in ("", "port", "jogo base") or detect_update_item(fname, notes)
+        items.append({
+            "id": str(row["id"]),
+            "game": str(row.get("game") or row.get("game_id") or row["id"]),
+            "name": fname or str(row.get("name") or "Port"),
+            "title": str(row.get("name") or clean_display_title(fname)),
+            "ext": file_ext_badge(fname) if fname else "PORT",
+            "kind": kind,
+            "version": version,
+            "platform": platform,
+            "size": n_bytes,
+            "hash": str(row.get("hash") or row.get("sha256") or "").strip().lower(),
+            "direct": direct,
+            "url": dl_url,
+            "page": str(row.get("page") or "").strip(),
+            "cover_data": str(row.get("cover") or "").strip(),
+            "caption": caption,
+            "notes": notes,
+            "added": added_ts,
+            "date_str": date_str,
+            "is_folder": False,
+            "is_update": is_upd,
+            "source": "mc_store",
+            "source_label": "Pelo Site",
+        })
+    items.sort(key=lambda x: (-float(x.get("added") or 0), (x.get("title") or "").lower()))
     return items
 
 
@@ -675,9 +985,53 @@ def _fetch_wiki_cover(q, rem_timeout):
 
 def fetch_cover_for_item(item, max_seconds=10.0):
     os.makedirs(COVERS_DIR, exist_ok=True)
+    cache_key = item.get("game") or item["id"]
+    for ext in ("jpg", "png", "webp"):
+        cand = os.path.join(COVERS_DIR, f"{cache_key}.{ext}")
+        if os.path.isfile(cand) and os.path.getsize(cand) > 500:
+            return cand
+
     out_path = os.path.join(COVERS_DIR, f"{item['id']}.jpg")
     if os.path.isfile(out_path) and os.path.getsize(out_path) > 500:
         return out_path
+
+    cov_data = item.get("cover_data") or ""
+    if cov_data.startswith("data:image/"):
+        try:
+            header, b64 = cov_data.split(",", 1)
+            is_webp = "webp" in header.lower()
+            if not (is_webp and item.get("skip_webp_cover")):
+                raw_img = base64.b64decode(b64)
+                if len(raw_img) > 200:
+                    if is_webp:
+                        try:
+                            from PIL import Image
+                            import io as _io
+                            cov_path = os.path.join(COVERS_DIR, f"{cache_key}.jpg")
+                            im = Image.open(_io.BytesIO(raw_img)).convert("RGB")
+                            im.save(cov_path, format="JPEG", quality=88)
+                            return cov_path
+                        except Exception:
+                            pass
+                    ext = "webp" if is_webp else ("png" if "png" in header.lower() else "jpg")
+                    cov_path = os.path.join(COVERS_DIR, f"{cache_key}.{ext}")
+                    with open(cov_path, "wb") as f:
+                        f.write(raw_img)
+                    return cov_path
+        except Exception:
+            pass
+    elif cov_data.startswith("https://"):
+        try:
+            req = urllib.request.Request(cov_data, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=8, context=SSL_CTX) as resp:
+                raw_img = resp.read(4 * 1024 * 1024)
+            if len(raw_img) > 200:
+                cov_path = os.path.join(COVERS_DIR, f"{cache_key}.jpg")
+                with open(cov_path, "wb") as f:
+                    f.write(raw_img)
+                return cov_path
+        except Exception:
+            pass
 
     deadline = time.time() + max_seconds
     def rem_timeout():
@@ -1385,8 +1739,8 @@ class InstallRunner:
 
         asyncio.run(_run())
 
-    def _stream_to_file(self, resp, dest_path):
-        total = int(resp.headers.get("Content-Length") or 0)
+    def _stream_to_file(self, resp, dest_path, expected_total=0):
+        total = int(resp.headers.get("Content-Length") or 0) or expected_total
         downloaded = 0
         start_t = time.time()
         last_ui_t = 0.0
@@ -1405,12 +1759,104 @@ class InstallRunner:
                     elapsed = max(now - start_t, 0.1)
                     speed = downloaded / elapsed
                     if total > 0:
+                        eta_s = int(max(0, total - downloaded) / max(speed, 1.0))
+                        eta_txt = f"~{eta_s}s" if eta_s < 120 else f"~{eta_s // 60}m"
                         self._emit(
                             pct=min(100.0, downloaded * 100.0 / total),
-                            detail=f"{format_size(downloaded)} / {format_size(total)}  ({format_size(speed)}/s)",
+                            detail=f"Baixando: {format_size(downloaded)} / {format_size(total)}  |  Velocidade: {format_size(speed)}/s  |  Tempo restante: {eta_txt}",
                         )
                     else:
-                        self._emit(detail=f"Baixado: {format_size(downloaded)}  ({format_size(speed)}/s)")
+                        self._emit(detail=f"Baixado: {format_size(downloaded)}  |  Velocidade: {format_size(speed)}/s")
+
+    def _download_mc_store(self, item, dest_path):
+        if self.cancel_ev.is_set():
+            raise DownloadCancelled()
+        store_key = read_secret_key(MC_STORE_KEY_PATH)
+        direct = item.get("direct") or ""
+        dl_url = item.get("url") or ""
+        page = item.get("page") or ""
+        expected_hash = (item.get("hash") or "").strip().lower()
+        expected_bytes = int(item.get("size") or 0)
+
+        m_page = re.match(r"^https://monteiro-cloud-downloads\.vercel\.app/d/([0-9a-f-]{36})$", page)
+        if m_page and len(store_key) == 64:
+            latest = None
+            for resolve_url in (page + "?store=1", f"{MC_STORE_ENDPOINT}?token={m_page.group(1)}"):
+                try:
+                    req_p = urllib.request.Request(resolve_url, headers={"User-Agent": USER_AGENT, "x-store": store_key})
+                    with urllib.request.urlopen(req_p, timeout=20, context=SSL_CTX) as resp_p:
+                        latest = json.loads(resp_p.read().decode("utf-8", "ignore"))
+                    if isinstance(latest, dict) and (latest.get("url") or latest.get("direct")):
+                        break
+                except Exception:
+                    latest = None
+            if isinstance(latest, dict):
+                direct = latest.get("direct") or direct
+                dl_url = latest.get("url") or dl_url
+                if latest.get("hash"):
+                    expected_hash = str(latest["hash"]).strip().lower()
+                if latest.get("bytes"):
+                    expected_bytes = int(latest["bytes"])
+
+        target_url = direct
+        headers = {"User-Agent": USER_AGENT}
+        if not target_url:
+            m_gf = re.match(r"^https://gofile\.io/d/([a-zA-Z0-9_-]+)$", dl_url)
+            if m_gf:
+                gf_key = read_secret_key(GOFILE_KEY_PATH)
+                if not gf_key:
+                    raise RuntimeError("Este port esta no GoFile sem link direto. Adicione gofile.key em Apps/BaixarPort/.")
+                gf_req = urllib.request.Request(
+                    f"https://api.gofile.io/contents/{m_gf.group(1)}",
+                    headers={"User-Agent": USER_AGENT, "Authorization": f"Bearer {gf_key}", "Cookie": f"accountToken={gf_key}"},
+                )
+                with urllib.request.urlopen(gf_req, timeout=25, context=SSL_CTX) as gf_resp:
+                    gf_data = json.loads(gf_resp.read().decode("utf-8", "ignore"))
+                if gf_data.get("status") != "ok":
+                    raise RuntimeError(f"GoFile retornou erro: {gf_data.get('status', 'desconhecido')}.")
+                children = ((gf_data.get("data") or {}).get("children") or {})
+                for child in children.values():
+                    if child.get("name") == item.get("name") or (expected_bytes > 0 and child.get("size") == expected_bytes):
+                        target_url = child.get("link") or ""
+                        break
+                if not target_url and children:
+                    first_c = next(iter(children.values()))
+                    target_url = first_c.get("link") or ""
+                if not target_url:
+                    raise RuntimeError("Arquivo nao encontrado no GoFile.")
+                headers["Authorization"] = f"Bearer {gf_key}"
+                headers["Cookie"] = f"accountToken={gf_key}"
+            elif dl_url.startswith("https://"):
+                target_url = dl_url
+
+        if not target_url.startswith("https://"):
+            raise RuntimeError("Link de download do site indisponivel ou invalido.")
+
+        req = urllib.request.Request(target_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as resp:
+            if self.cancel_ev.is_set():
+                raise DownloadCancelled()
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype:
+                raise RuntimeError("O servidor retornou uma pagina HTML em vez do arquivo.")
+            self._stream_to_file(resp, dest_path, expected_total=expected_bytes)
+
+        if expected_bytes > 0 and os.path.getsize(dest_path) != expected_bytes:
+            raise RuntimeError("Download incompleto: tamanho diferente do catalogo.")
+
+        if expected_hash:
+            self._emit(step="1/3 Verificando integridade SHA-256...", pct=100.0, detail=item.get("name", ""))
+            h = hashlib.sha256()
+            with open(dest_path, "rb") as f:
+                while True:
+                    if self.cancel_ev.is_set():
+                        raise DownloadCancelled()
+                    blk = f.read(262144)
+                    if not blk:
+                        break
+                    h.update(blk)
+            if h.hexdigest().lower() != expected_hash:
+                raise RuntimeError("SHA-256 diferente do catalogo. Download cancelado por seguranca.")
 
     def _download_single(self, fid, dest_path):
         if self.cancel_ev.is_set():
@@ -1487,7 +1933,11 @@ class InstallRunner:
         extract_dir = os.path.join(TMP_ROOT, "extracted")
         os.makedirs(extract_dir, exist_ok=True)
 
-        if item.get("source") == "telegram":
+        if item.get("source") == "mc_store":
+            archive_path = os.path.join(TMP_ROOT, name)
+            self._download_mc_store(item, archive_path)
+            to_extract = [archive_path]
+        elif item.get("source") == "telegram":
             chat_target = item.get("tg_chat", "me")
             parts = item.get("parts") or [{"tg_msg_id": item["tg_msg_id"], "name": name}]
             if len(parts) > 1:
@@ -1623,19 +2073,27 @@ class AppGUI:
         self.cover_sem = threading.Semaphore(3)
         self.details_cache = {}
         self.details_pending = set()
+        self.bg_tex = self._load_bg_texture("bg.png")
+        self.bg_home_tex = self._load_bg_texture("bg_home.png")
 
         self.evdev = EvdevInput()
         self.all_items = []
         self.items = []
         self.idx = 0
         self.scroll = 0
-        self.grid_cols = 3
-        self.grid_rows = 2
-        self.visible_cards = self.grid_cols * self.grid_rows
+        self.grid_cols = 5
+        self.grid_rows = 1
+        self.visible_cards = 5
         self.focus_area = "GRID"  # GRID or NAV
-        self.nav_idx = 0  # 0: Fontes, 1: + Grupo, 2: Buscar, 3: Atualizar
+        self.nav_idx = 0  # 0: Buscar, 1: Ordenar, 2: Fontes, 3: Atualizar
+        self.home_idx = 0  # 0: Pelo Site, 1: Pelo Telegram
+        self.sort_mode = "recent"  # recent or name
 
         self.search_query = ""
+        self.global_search_seq = 0
+        self.global_search_loading = False
+        self.global_search_query = ""
+        self.global_search_results = []
         self.kb_mode = "SEARCH"  # SEARCH or ADD_SOURCE
         self.kb_row = 0
         self.kb_col = 0
@@ -1650,12 +2108,15 @@ class AppGUI:
             list("klmnopqrst"),
             list("uvwxyz0123"),
             list("456789@._/-"),
-            ["ESPACO", "APAGAR", "LIMPAR", "OK"],
+            ["CAPS", "APAGAR", "LIMPAR", "OK"],
         ]
+        self.kb_caps = False
+        self.add_source_kind = "telegram"  # telegram or drive
         self.source_input = ""
         self.source_error = ""
 
         self.custom_sources = load_custom_tg_sources()
+        self.custom_drive_sources = load_custom_drive_sources()
         self.sources = self._build_sources_list()
         self.source_idx = 0
         self.source_menu_idx = 0
@@ -1664,8 +2125,8 @@ class AppGUI:
         self.has_more = False
         self.next_offset_id = 0
 
-        self.state = "LOADING"  # LOADING, LIST, CONFIRM, SEARCH, SOURCES, PROGRESS, DONE, ERROR
-        self.status_msg = "Conectando..."
+        self.state = "HOME"  # HOME, LOADING, LIST, CONFIRM, SEARCH, SOURCES, PROGRESS, DONE, ERROR
+        self.status_msg = "Pronto"
         self.error_msg = ""
         self.progress_step = ""
         self.progress_pct = 0.0
@@ -1807,8 +2268,17 @@ class AppGUI:
         with self.lock:
             if fid in self.cover_cache:
                 return self.cover_cache[fid]
-        path = os.path.join(COVERS_DIR, f"{fid}.jpg")
-        if os.path.isfile(path) and os.path.getsize(path) > 500:
+        cache_key = item.get("game") or fid
+        path = None
+        for ckey in (cache_key, fid):
+            for ext in ("jpg", "png", "webp"):
+                cand = os.path.join(COVERS_DIR, f"{ckey}.{ext}")
+                if os.path.isfile(cand) and os.path.getsize(cand) > 500:
+                    path = cand
+                    break
+            if path:
+                break
+        if path:
             try:
                 surf = sdl2.ext.image.load_img(path)
                 if not surf:
@@ -1818,6 +2288,17 @@ class AppGUI:
                     self.cover_cache[fid] = tex
                 return tex
             except Exception:
+                if path.lower().endswith(".webp") and not item.get("skip_webp_cover"):
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
+                    item["skip_webp_cover"] = True
+                    with self.lock:
+                        if fid not in self.cover_pending:
+                            self.cover_pending[fid] = time.time()
+                            threading.Thread(target=self._bg_fetch_cover, args=(item,), daemon=True).start()
+                    return None
                 with self.lock:
                     self.cover_cache[fid] = None
                 return None
@@ -1887,6 +2368,17 @@ class AppGUI:
 
     def _bg_fetch_details(self, item):
         fid = item["id"]
+        if item.get("source") == "mc_store":
+            sz = item.get("size", 0)
+            installed = self._check_installed_on_sd(item)
+            with self.lock:
+                self.details_cache[fid] = {
+                    "size_str": format_size(sz) if sz > 0 else "Desconhecido",
+                    "date_str": item.get("date_str", "Site"),
+                    "parts": [item["name"]],
+                    "installed": installed,
+                }
+            return
         if item.get("source") == "telegram":
             sz = item.get("size", 0)
             parts_list = item.get("parts") or []
@@ -1939,9 +2431,53 @@ class AppGUI:
                 "installed": installed,
             }
 
+    @staticmethod
+    def _is_tg_group_194(chat_val, label=""):
+        c = str(chat_val or "").strip()
+        l = str(label or "").strip()
+        return bool(
+            re.search(r"(?:^|[/_#\s-])194(?:$|\b)", c)
+            or re.search(r"(?:^|[/_#\s-])194(?:$|\b)", l)
+        )
+
+    def _get_default_telegram_source_idx(self):
+        for i, s in enumerate(self.sources):
+            if s["kind"] == "telegram" and self._is_tg_group_194(s.get("chat"), s.get("label")):
+                return i
+        for i, s in enumerate(self.sources):
+            if s["kind"] == "telegram" and s.get("chat") != "me":
+                return i
+        for i, s in enumerate(self.sources):
+            if s["kind"] == "telegram":
+                return i
+        return None
+
     def _build_sources_list(self):
-        srcs = []
+        srcs = [{
+            "id": "mc_store",
+            "kind": "mc_store",
+            "chat": None,
+            "label": "Pelo Site (Catalogo)",
+            "removable": False,
+        }]
         if has_telegram_session():
+            pri_194 = []
+            others = []
+            for cs in self.custom_sources:
+                chat_val = cs["chat"]
+                entry = {
+                    "id": f"tg:{chat_val}",
+                    "kind": "telegram",
+                    "chat": chat_val,
+                    "label": cs["label"],
+                    "removable": True,
+                }
+                if self._is_tg_group_194(chat_val, cs["label"]):
+                    pri_194.append(entry)
+                else:
+                    others.append(entry)
+            srcs.extend(pri_194)
+            srcs.extend(others)
             srcs.append({
                 "id": "tg:me",
                 "kind": "telegram",
@@ -1949,27 +2485,23 @@ class AppGUI:
                 "label": "Telegram Salvos",
                 "removable": False,
             })
-            for cs in self.custom_sources:
-                chat_val = cs["chat"]
-                srcs.append({
-                    "id": f"tg:{chat_val}",
-                    "kind": "telegram",
-                    "chat": chat_val,
-                    "label": cs["label"],
-                    "removable": True,
-                })
-        srcs.append({
-            "id": "drive",
-            "kind": "drive",
-            "chat": None,
-            "label": "Google Drive",
-            "removable": False,
-        })
+        for ds in self.custom_drive_sources:
+            fid = ds["folder_id"]
+            srcs.append({
+                "id": f"drive:{fid}",
+                "kind": "drive",
+                "chat": None,
+                "folder_id": fid,
+                "label": ds["label"],
+                "removable": True,
+            })
         return srcs
 
     def current_source(self):
         if not self.sources:
             self.sources = self._build_sources_list()
+        if not self.sources:
+            return None
         if self.source_idx >= len(self.sources):
             self.source_idx = 0
         return self.sources[self.source_idx]
@@ -1982,6 +2514,28 @@ class AppGUI:
         self.start_fetch_list(force_refresh=force_refresh)
 
     def add_custom_source(self, raw_text):
+        if self.add_source_kind == "drive":
+            fid, label = normalize_drive_folder_input(raw_text)
+            if fid is None:
+                self.source_error = "Link ou ID do Google Drive invalido."
+                return False
+            for existing in self.custom_drive_sources:
+                if existing["folder_id"] == fid:
+                    self.sources = self._build_sources_list()
+                    for idx_s, s in enumerate(self.sources):
+                        if s["id"] == f"drive:{fid}":
+                            self.select_source(idx_s, force_refresh=True)
+                            return True
+                    return True
+            self.custom_drive_sources.append({"label": label, "folder_id": fid})
+            save_custom_drive_sources(self.custom_drive_sources)
+            self.sources = self._build_sources_list()
+            for idx_s, s in enumerate(self.sources):
+                if s["id"] == f"drive:{fid}":
+                    self.select_source(idx_s, force_refresh=True)
+                    return True
+            return True
+
         chat_val, label = normalize_tg_chat_input(raw_text)
         if chat_val is None:
             self.source_error = "Link invalido. Use @canal, t.me/canal ou ID (-100...)."
@@ -2012,15 +2566,30 @@ class AppGUI:
         target = self.sources[menu_idx]
         if not target.get("removable"):
             return
-        cur_id = self.current_source()["id"]
-        self.custom_sources = [
-            cs for cs in self.custom_sources
-            if f"tg:{cs['chat']}" != target["id"]
-        ]
-        save_custom_tg_sources(self.custom_sources)
+        cur = self.current_source()
+        cur_id = cur["id"] if cur else None
+        if target["kind"] == "drive":
+            self.custom_drive_sources = [
+                ds for ds in self.custom_drive_sources
+                if f"drive:{ds['folder_id']}" != target["id"]
+            ]
+            save_custom_drive_sources(self.custom_drive_sources)
+        else:
+            self.custom_sources = [
+                cs for cs in self.custom_sources
+                if f"tg:{cs['chat']}" != target["id"]
+            ]
+            save_custom_tg_sources(self.custom_sources)
         self.source_cache.pop(target["id"], None)
         self.sources = self._build_sources_list()
-        self.source_menu_idx = min(self.source_menu_idx, len(self.sources))
+        self.source_menu_idx = min(self.source_menu_idx, len(self.sources) + 1)
+        if not self.sources:
+            with self.lock:
+                self.all_items = []
+                self.items = []
+                self.source_idx = 0
+                self.state = "SOURCES"
+            return
         if cur_id == target["id"]:
             self.select_source(0)
         else:
@@ -2031,6 +2600,16 @@ class AppGUI:
 
     def start_fetch_list(self, force_refresh=False):
         src = self.current_source()
+        if src is None:
+            with self.lock:
+                self.all_items = []
+                self.items = []
+                self.has_more = False
+                self.next_offset_id = 0
+                self.loading_more = False
+                self.source_menu_idx = 0
+                self.state = "SOURCES"
+            return
         if not force_refresh and src["id"] in self.source_cache:
             cached = self.source_cache[src["id"]]
             with self.lock:
@@ -2053,7 +2632,17 @@ class AppGUI:
 
     def _bg_fetch_list(self, src):
         try:
-            if src["kind"] == "telegram":
+            if src["kind"] == "mc_store":
+                items = fetch_mc_store_items()
+                offset_id = 0
+                has_more = False
+                self.source_cache[src["id"]] = {
+                    "groups": {},
+                    "items": list(items),
+                    "next_offset_id": 0,
+                    "has_more": False,
+                }
+            elif src["kind"] == "telegram":
                 groups = {}
                 offset_id = 0
                 has_more = True
@@ -2076,7 +2665,7 @@ class AppGUI:
                     "has_more": has_more,
                 }
             else:
-                items = fetch_drive_files()
+                items = fetch_drive_files(src["folder_id"])
                 offset_id = 0
                 has_more = False
                 self.source_cache[src["id"]] = {
@@ -2215,11 +2804,98 @@ class AppGUI:
             if still_active:
                 shutil.rmtree(TMP_ROOT, ignore_errors=True)
 
+    def _item_matches_query(self, it, q_low):
+        return (
+            q_low in (it.get("title") or "").lower()
+            or q_low in (it.get("name") or "").lower()
+            or q_low in (it.get("caption") or "").lower()
+            or q_low in (it.get("notes") or "").lower()
+        )
+
+    def _item_dedup_key(self, it):
+        src_k = it.get("source") or "drive"
+        if src_k == "telegram":
+            return ("telegram", str(it.get("tg_chat") or ""), str(it.get("tg_msg_id") or it.get("id") or ""))
+        return (src_k, str(it.get("id") or ""))
+
+    def start_global_search(self, query):
+        q_clean = (query or "").strip()
+        if not q_clean:
+            with self.lock:
+                self.global_search_seq += 1
+                self.global_search_loading = False
+                self.global_search_query = ""
+                self.global_search_results = []
+            return
+        with self.lock:
+            self.global_search_seq += 1
+            my_seq = self.global_search_seq
+            self.global_search_loading = True
+            self.global_search_query = q_clean
+            self.global_search_results = []
+            sources_snap = list(self.sources)
+            cached_mc = list((self.source_cache.get("mc_store") or {}).get("items") or [])
+        threading.Thread(
+            target=self._bg_global_search,
+            args=(my_seq, q_clean, sources_snap, cached_mc),
+            daemon=True,
+        ).start()
+
+    def _bg_global_search(self, my_seq, query, sources_snap, cached_mc):
+        q_low = query.lower()
+        found = []
+
+        # 1. Site (mc_store): fetch full catalog if not yet cached
+        if has_mc_store_key():
+            try:
+                mc_items = cached_mc
+                if not mc_items:
+                    mc_items = fetch_mc_store_items()
+                    with self.lock:
+                        self.source_cache["mc_store"] = {
+                            "groups": {},
+                            "items": list(mc_items),
+                            "next_offset_id": 0,
+                            "has_more": False,
+                        }
+                for it in mc_items:
+                    if self._item_matches_query(it, q_low):
+                        found.append(it)
+            except Exception:
+                pass
+
+        # 2. Full Telegram search across all configured Telegram sources
+        if has_telegram_session():
+            tg_sources = [s for s in sources_snap if s.get("kind") == "telegram"]
+            if tg_sources:
+                try:
+                    tg_hits = search_all_telegram_sources(tg_sources, query)
+                    found.extend(tg_hits)
+                except Exception:
+                    pass
+
+        with self.lock:
+            if self.global_search_seq != my_seq:
+                return
+            self.global_search_results = found
+            self.global_search_loading = False
+            self.refresh_installed_flags()
+            for it in self.global_search_results:
+                it["installed"] = self._check_installed_on_sd(it)
+            if self.search_query.strip().lower() == q_low:
+                self.apply_search_filter(preserve_pos=True)
+
     def apply_search_filter(self, preserve_pos=False):
         q = self.search_query.strip().lower()
         if not q:
-            self.items = list(self.all_items)
-            if self.has_more and self.current_source()["kind"] == "telegram":
+            base_list = list(self.all_items)
+            if self.sort_mode == "recent":
+                base_list.sort(key=lambda x: (-float(x.get("added") or x.get("date_ts") or x.get("tg_msg_id") or 0), (x.get("title") or "").lower()))
+            else:
+                base_list.sort(key=lambda x: (x.get("title") or "").lower())
+            self.items = base_list
+            cur_src = self.current_source()
+            if self.has_more and cur_src and cur_src["kind"] == "telegram":
                 self.items.append({
                     "id": "__LOAD_MORE__",
                     "is_load_more": True,
@@ -2229,12 +2905,35 @@ class AppGUI:
                     "name": "Buscar lote anterior no Telegram",
                 })
         else:
-            self.items = [
-                it for it in self.all_items
-                if q in it["title"].lower()
-                or q in it["name"].lower()
-                or q in it.get("caption", "").lower()
-            ]
+            seen_keys = set()
+            merged = []
+
+            def _add_if_match(it):
+                if it.get("is_load_more"):
+                    return
+                if not self._item_matches_query(it, q):
+                    return
+                k = self._item_dedup_key(it)
+                if k in seen_keys:
+                    return
+                seen_keys.add(k)
+                merged.append(it)
+
+            for it in self.all_items:
+                _add_if_match(it)
+            for s_id, c_entry in self.source_cache.items():
+                for it in (c_entry.get("items") or []):
+                    _add_if_match(it)
+            if self.global_search_query.strip().lower() == q:
+                for it in self.global_search_results:
+                    _add_if_match(it)
+
+            if self.sort_mode == "recent":
+                merged.sort(key=lambda x: (-float(x.get("added") or x.get("date_ts") or x.get("tg_msg_id") or 0), (x.get("title") or "").lower()))
+            else:
+                merged.sort(key=lambda x: (x.get("title") or "").lower())
+            self.items = merged
+
         if preserve_pos and self.items:
             self.idx = max(0, min(self.idx, len(self.items) - 1))
             max_row_scroll = max(0, ((len(self.items) - 1) // self.grid_cols - self.grid_rows + 1) * self.grid_cols)
@@ -2297,6 +2996,30 @@ class AppGUI:
             return
         if self.screen_off:
             return
+        if self.state == "HOME":
+            if act in ("LEFT", "RIGHT"):
+                self.home_idx = 1 - self.home_idx
+            elif act in ("A", "START"):
+                if self.home_idx == 0:
+                    self.select_source(0)
+                else:
+                    tg_idx = self._get_default_telegram_source_idx()
+                    if tg_idx is not None:
+                        self.select_source(tg_idx)
+                    else:
+                        self.source_menu_idx = 0
+                        self.state = "SOURCES"
+            elif act == "Y":
+                self.kb_mode = "SEARCH"
+                self.kb_row = 0
+                self.kb_col = 0
+                self.state = "SEARCH"
+            elif act in ("SELECT", "L2", "R2", "X"):
+                self.source_menu_idx = 0
+                self.state = "SOURCES"
+            elif act == "B":
+                self.running = False
+            return
         if self.state == "LIST":
             if act == "Y":
                 self.kb_mode = "SEARCH"
@@ -2322,30 +3045,27 @@ class AppGUI:
                     self.focus_area = "GRID"
                 elif act in ("A", "START"):
                     if self.nav_idx == 0:
-                        self.source_menu_idx = 0
-                        self.state = "SOURCES"
-                    elif self.nav_idx == 1:
-                        self.kb_mode = "ADD_SOURCE"
-                        self.source_input = ""
-                        self.source_error = ""
-                        self.kb_row = 0
-                        self.kb_col = 0
-                        self.state = "SEARCH"
-                    elif self.nav_idx == 2:
                         self.kb_mode = "SEARCH"
                         self.kb_row = 0
                         self.kb_col = 0
                         self.state = "SEARCH"
+                    elif self.nav_idx == 1:
+                        self.sort_mode = "recent" if self.sort_mode == "name" else "name"
+                        self.apply_search_filter(preserve_pos=True)
+                    elif self.nav_idx == 2:
+                        self.source_menu_idx = 0
+                        self.state = "SOURCES"
                     elif self.nav_idx == 3:
                         self.start_fetch_list(force_refresh=True)
                 elif act == "B":
                     if self.search_query:
                         self.search_query = ""
+                        self.start_global_search("")
                         self.apply_search_filter()
                     elif total > 0:
                         self.focus_area = "GRID"
                     else:
-                        self.running = False
+                        self.state = "HOME"
                 return
 
             if total == 0:
@@ -2353,9 +3073,10 @@ class AppGUI:
                 if act == "B":
                     if self.search_query:
                         self.search_query = ""
+                        self.start_global_search("")
                         self.apply_search_filter()
                     else:
-                        self.running = False
+                        self.state = "HOME"
                 return
 
             if act == "LEFT":
@@ -2365,15 +3086,7 @@ class AppGUI:
                 if self.idx < total - 1:
                     self.idx += 1
             elif act == "UP":
-                if self.idx >= self.grid_cols:
-                    self.idx -= self.grid_cols
-                else:
-                    self.focus_area = "NAV"
-            elif act == "DOWN":
-                if self.idx + self.grid_cols < total:
-                    self.idx += self.grid_cols
-                elif self.idx // self.grid_cols < (total - 1) // self.grid_cols:
-                    self.idx = total - 1
+                self.focus_area = "NAV"
             elif act == "L1":
                 self.idx = max(0, self.idx - self.visible_cards)
             elif act == "R1":
@@ -2386,39 +3099,46 @@ class AppGUI:
             elif act == "B":
                 if self.search_query:
                     self.search_query = ""
+                    self.start_global_search("")
                     self.apply_search_filter()
                 else:
-                    self.running = False
+                    self.state = "HOME"
 
-            cur_row = self.idx // self.grid_cols
-            top_row = self.scroll // self.grid_cols
-            if cur_row < top_row:
-                self.scroll = cur_row * self.grid_cols
-            elif cur_row >= top_row + self.grid_rows:
-                self.scroll = (cur_row - self.grid_rows + 1) * self.grid_cols
+            if self.idx < self.scroll:
+                self.scroll = self.idx
+            elif self.idx >= self.scroll + self.visible_cards:
+                self.scroll = self.idx - self.visible_cards + 1
+            max_scroll = max(0, total - self.visible_cards)
+            if self.scroll > max_scroll:
+                self.scroll = max_scroll
 
         elif self.state == "SOURCES":
-            # Row 0 is "+ Adicionar Grupo / Canal (Telegram)", rows 1..N are self.sources
-            total_rows = len(self.sources) + 1
+            # Row 0: "+ Adicionar pelo Telegram", Row 1: "+ Adicionar pelo Google Drive", rows 2..N+1: self.sources
+            total_rows = len(self.sources) + 2
             if act == "UP":
                 self.source_menu_idx = (self.source_menu_idx - 1) % total_rows
             elif act == "DOWN":
                 self.source_menu_idx = (self.source_menu_idx + 1) % total_rows
             elif act in ("A", "START"):
-                if self.source_menu_idx == 0:
+                if self.source_menu_idx in (0, 1):
                     self.kb_mode = "ADD_SOURCE"
+                    self.add_source_kind = "telegram" if self.source_menu_idx == 0 else "drive"
+                    self.kb_caps = False
                     self.source_input = ""
                     self.source_error = ""
                     self.kb_row = 0
                     self.kb_col = 0
                     self.state = "SEARCH"
                 else:
-                    self.select_source(self.source_menu_idx - 1)
+                    self.select_source(self.source_menu_idx - 2)
             elif act == "Y":
-                if self.source_menu_idx > 0:
-                    self.remove_custom_source(self.source_menu_idx - 1)
+                if self.source_menu_idx >= 2:
+                    self.remove_custom_source(self.source_menu_idx - 2)
             elif act in ("B", "L2", "R2", "SELECT"):
-                self.state = "LIST" if self.all_items else "ERROR"
+                if self.all_items:
+                    self.state = "LIST"
+                else:
+                    self.state = "HOME"
 
         elif self.state == "SEARCH":
             rows = self.kb_rows_source if self.kb_mode == "ADD_SOURCE" else self.kb_rows
@@ -2436,8 +3156,8 @@ class AppGUI:
                 key = rows[self.kb_row][self.kb_col]
                 if self.kb_mode == "ADD_SOURCE":
                     self.source_error = ""
-                    if key == "ESPACO":
-                        pass
+                    if key == "CAPS":
+                        self.kb_caps = not self.kb_caps
                     elif key == "APAGAR":
                         self.source_input = self.source_input[:-1]
                     elif key == "LIMPAR":
@@ -2446,7 +3166,8 @@ class AppGUI:
                         self.add_custom_source(self.source_input)
                         return
                     else:
-                        self.source_input += key
+                        ch = key.upper() if (self.kb_caps and key.isalpha()) else key
+                        self.source_input += ch
                 else:
                     if key == "ESPACO":
                         self.search_query += " "
@@ -2454,8 +3175,10 @@ class AppGUI:
                         self.search_query = self.search_query[:-1]
                     elif key == "LIMPAR":
                         self.search_query = ""
+                        self.start_global_search("")
                     elif key == "OK":
                         self.apply_search_filter()
+                        self.start_global_search(self.search_query)
                         self.state = "LIST"
                         return
                     else:
@@ -2466,6 +3189,10 @@ class AppGUI:
                     self.state = "SOURCES"
                 else:
                     self.apply_search_filter()
+                    if self.search_query.strip():
+                        self.start_global_search(self.search_query)
+                    else:
+                        self.start_global_search("")
                     self.state = "LIST"
 
         elif self.state == "CONFIRM":
@@ -2502,11 +3229,23 @@ class AppGUI:
                 if self.items:
                     self.state = "LIST"
                 else:
-                    self.running = False
+                    self.state = "HOME"
 
         elif self.state == "LOADING":
             if act == "B":
-                self.running = False
+                self.state = "HOME"
+
+    def _load_bg_texture(self, filename):
+        path = os.path.join(APP_DIR, filename)
+        if not os.path.isfile(path):
+            return None
+        try:
+            surf = sdl2.ext.image.load_img(path)
+            if not surf:
+                return None
+            return sdl2.ext.renderer.Texture(self.renderer, surf)
+        except Exception:
+            return None
 
     def _draw_border(self, x, y, w, h, color, thickness=2):
         for t in range(thickness):
@@ -2514,230 +3253,358 @@ class AppGUI:
 
     def render(self):
         self.renderer.clear(C_BG)
+        bg_tex = self.bg_home_tex if (self.state == "HOME" and self.bg_home_tex) else self.bg_tex
+        if bg_tex:
+            self.renderer.copy(bg_tex, dstrect=(0, 0, W, H))
+            veil_alpha = 70 if self.state == "HOME" else 120
+            self.draw_rect(0, 0, W, H, (8, 10, 18, veil_alpha))
 
         src = self.current_source()
-        src_label = src["label"]
-        short_src = src_label if len(src_label) <= 17 else (src_label[:15] + "..")
+        src_label = src["label"] if src else "Nenhuma fonte"
+        src_kind = src["kind"] if src else ""
         n_ports = len(self.all_items) if not self.search_query.strip() else len(self.items)
         free_gb = get_free_sd_gb()
+        bat_pct = get_battery_pct()
+        wifi_ok = is_wifi_connected()
+        clock_str = time.strftime("%H:%M")
 
-        # Top Play Store Navigation Bar
-        self.draw_rect(0, 0, W, 74, C_TOPBAR)
-        self.draw_rect(0, 73, W, 1, C_BORDER)
-        self.draw_rounded_rect(24, 15, 44, 44, 12, C_GREEN, shadow=True)
-        self.draw_text("BP", 46, 23, self.font_md, C_TEXT, align="center")
-        self.draw_text("Baixar Port", 78, 12, self.font_lg, C_TEXT)
-        self.draw_text(f"SD: {free_gb:.1f} GB", 78, 44, self.font_sm, C_GREEN if free_gb > 2 else C_YELLOW)
+        # Top Bar - Trimui Hub
+        self.draw_rect(0, 0, W, 68, C_TOPBAR)
+        self.draw_rect(0, 67, W, 1, C_BORDER)
+        self.draw_rounded_rect(26, 14, 40, 40, 11, C_ACCENT_SOFT, border_color=C_ACCENT, border_thickness=1, shadow=True)
+        self.draw_text("TH", 46, 23, self.font_md, C_CYAN, align="center")
+        self.draw_text("Trimui Hub", 78, 12, self.font_lg, C_TEXT)
+        self.draw_rounded_rect(226, 17, 68, 22, 11, C_ACCENT_SOFT, border_color=C_ACCENT, border_thickness=1)
+        self.draw_text(f"v{APP_VERSION}", 260, 19, self.font_sm, C_CYAN, align="center")
+        self.draw_text("Jogos  •  Ports  •  Atualizacoes", 78, 40, self.font_sm, C_MUTED)
 
-        search_lbl = f"Filtro: {self.search_query[:8]}" if self.search_query else "[Y] Buscar"
-        nav_btns = [
-            (305, 300, f"Canais: {short_src}", C_ACCENT_SOFT, C_ACCENT),
-            (618, 235, "+ Adicionar Grupo", C_GREEN_DARK, C_GREEN),
-            (866, 185, search_lbl, C_BADGE, C_BORDER),
-            (1064, 188, "[X] Atualizar", C_BADGE, C_BORDER),
-        ]
-        nav_active = (self.state == "LIST" and self.focus_area == "NAV")
-        for b_i, (bx, bw, btxt, bg_col, bd_col) in enumerate(nav_btns):
-            focused = nav_active and (self.nav_idx == b_i)
-            self.draw_rounded_rect(
-                bx, 15, bw, 44, 11,
-                C_ACCENT if focused else bg_col,
-                border_color=C_TEXT if focused else bd_col,
-                border_thickness=2 if focused else 1,
+        # Right Telemetry (SD, Wi-Fi, Battery, Clock)
+        self.draw_rounded_rect(820, 19, 130, 30, 8, C_CARD, border_color=C_BORDER, border_thickness=1)
+        self.draw_text(f"SD {free_gb:.1f} GB", 885, 25, self.font_sm, C_GREEN if free_gb > 2 else C_YELLOW, align="center")
+
+        wifi_col = C_CYAN if wifi_ok else C_MUTED
+        self.draw_rounded_rect(962, 19, 76, 30, 8, C_CARD, border_color=wifi_col, border_thickness=1)
+        self.draw_text("Wi-Fi" if wifi_ok else "Off", 1000, 25, self.font_sm, wifi_col, align="center")
+
+        bat_txt = f"{bat_pct}%" if bat_pct is not None else "USB"
+        bat_col = C_GREEN if (bat_pct is None or bat_pct > 25) else C_RED
+        self.draw_rounded_rect(1048, 19, 84, 30, 8, C_CARD, border_color=bat_col, border_thickness=1)
+        self.draw_text(bat_txt, 1090, 25, self.font_sm, bat_col, align="center")
+
+        self.draw_text(clock_str, W - 32, 23, self.font_md, C_TEXT, align="right")
+
+        if self.state == "HOME":
+            self.draw_text("Baixar Jogos", 64, 114, self.font_lg, C_CYAN)
+            self.draw_text("Escolha como deseja acessar o catalogo de jogos", 64, 152, self.font_md, C_MUTED)
+
+            tg_def_idx = self._get_default_telegram_source_idx()
+            tg_def_label = self.sources[tg_def_idx]["label"] if tg_def_idx is not None else "Telegram / Google Drive"
+            cards = [
+                {
+                    "x": 64,
+                    "title": "Pelo Site",
+                    "desc1": "Acesse o catalogo online de jogos",
+                    "desc2": "e faca o download direto.",
+                    "badge": "WEB",
+                    "col": C_ACCENT,
+                    "bg_soft": C_ACCENT_SOFT,
+                    "status": "Chave configurada" if has_mc_store_key() else "Requer trimui-admin.key",
+                },
+                {
+                    "x": 664,
+                    "title": "Pelo Telegram",
+                    "desc1": "Entre no nosso grupo/canal e tenha",
+                    "desc2": "acesso a jogos, packs e novidades.",
+                    "badge": "TG",
+                    "col": C_CYAN,
+                    "bg_soft": C_CYAN_DARK,
+                    "status": f"Padrao: {tg_def_label[:24]}" if tg_def_idx is not None else "Telegram / Google Drive",
+                },
+            ]
+            for c_i, c in enumerate(cards):
+                sel = (self.home_idx == c_i)
+                cx, cy, cw, ch = c["x"], 226, 552, 250
+                self.draw_rounded_rect(
+                    cx, cy, cw, ch, 18,
+                    C_CARD_SEL if sel else C_PANEL,
+                    border_color=c["col"] if sel else C_BORDER,
+                    border_thickness=3 if sel else 1,
+                    shadow=True,
+                )
+                self.draw_rounded_rect(cx + 32, cy + 56, 86, 86, 43, c["bg_soft"], border_color=c["col"], border_thickness=2)
+                self.draw_text(c["badge"], cx + 75, cy + 86, self.font_lg, c["col"], align="center")
+                self.draw_text(c["title"], cx + 144, cy + 56, self.font_lg, C_TEXT)
+                self.draw_text(c["desc1"], cx + 144, cy + 98, self.font_sm, C_MUTED, max_w=350)
+                self.draw_text(c["desc2"], cx + 144, cy + 122, self.font_sm, C_MUTED, max_w=350)
+                self.draw_rounded_rect(cx + 144, cy + 174, 230, 32, 10, C_BADGE, border_color=c["col"] if sel else C_BORDER, border_thickness=1)
+                self.draw_text(c["status"], cx + 259, cy + 181, self.font_sm, c["col"] if sel else C_MUTED, align="center")
+
+            self.draw_rounded_rect(64, 520, 1152, 56, 14, C_PANEL, border_color=C_BORDER, border_thickness=1)
+            self.draw_text(
+                "Dica: Aperte [SELECT] ou [X] para gerenciar Canais do Telegram e Pastas do Google Drive.",
+                W // 2, 538, self.font_sm, C_MUTED, align="center",
             )
-            self.draw_text(btxt, bx + bw // 2, 26, self.font_sm, C_TEXT, max_w=bw - 16, align="center")
 
-        # Sub-bar: Active source & hint
-        self.draw_rect(0, 74, W, 38, (15, 19, 28, 255))
-        self.draw_rect(0, 111, W, 1, C_BORDER)
-        self.draw_rounded_rect(25, 88, 10, 10, 5, C_GREEN if src["kind"] == "telegram" else C_YELLOW)
-        sub_txt = f"Fonte ativa: {src_label}   •   {n_ports} port(s)"
-        if self.search_query:
-            sub_txt += f"   •   Busca: '{self.search_query}'"
-        self.draw_text(sub_txt, 44, 83, self.font_sm, C_TEXT, max_w=760)
-        self.draw_text("Cima: Menu   •   [L1/R1] Pagina   •   [SELECT] Canais", W - 26, 83, self.font_sm, C_MUTED, align="right")
-
-        if self.state == "LOADING":
+        elif self.state == "LOADING":
             self.draw_rounded_rect(220, 260, 840, 170, 18, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
             self.draw_text("Carregando catalogo...", W // 2, 292, self.font_lg, C_TEXT, align="center")
             self.draw_text(self.status_msg, W // 2, 344, self.font_md, C_MUTED, align="center", max_w=780)
 
-        elif self.state in ("LIST", "CONFIRM"):
+        elif self.state == "LIST":
+            self.draw_text("Catalogo de Jogos", 28, 82, self.font_lg, C_TEXT)
+            self.draw_text("Acesse e baixe jogos para o seu Trimui Smart Pro", 28, 114, self.font_sm, C_MUTED)
+
+            # Sub-bar: Active source + filter buttons
+            self.draw_rounded_rect(28, 144, 10, 10, 5, C_ACCENT if src_kind == "mc_store" else (C_CYAN if src_kind == "telegram" else C_YELLOW))
+            if self.search_query.strip():
+                if self.global_search_loading:
+                    sub_txt = f"Buscando '{self.search_query.strip()}' em todo o Telegram e Site... ({n_ports})"
+                else:
+                    sub_txt = f"Busca Site + Telegram: '{self.search_query.strip()}'  •  {n_ports} jogo(s)"
+            else:
+                sub_txt = f"{src_label}  •  {n_ports} jogo(s)"
+            self.draw_text(sub_txt, 46, 140, self.font_sm, C_TEXT, max_w=420)
+
+            search_lbl = f"Filtro: {self.search_query[:10]}" if self.search_query else "Buscar jogos..."
+            sort_lbl = "Nome - A a Z" if self.sort_mode == "name" else "Mais recentes"
+            nav_btns = [
+                (488, 220, search_lbl, C_CARD, C_BORDER),
+                (720, 180, sort_lbl, C_CARD, C_BORDER),
+                (912, 180, "Fontes / Canais", C_ACCENT_SOFT, C_ACCENT),
+                (1104, 148, "[X] Atualizar", C_CYAN_DARK, C_CYAN),
+            ]
+            nav_active = (self.focus_area == "NAV")
+            for b_i, (bx, bw, btxt, bg_col, bd_col) in enumerate(nav_btns):
+                focused = nav_active and (self.nav_idx == b_i)
+                self.draw_rounded_rect(
+                    bx, 132, bw, 36, 10,
+                    C_ACCENT if focused else bg_col,
+                    border_color=C_TEXT if focused else bd_col,
+                    border_thickness=2 if focused else 1,
+                )
+                self.draw_text(btxt, bx + bw // 2, 141, self.font_sm, C_TEXT, max_w=bw - 14, align="center")
+
             if not self.items:
                 self.draw_rounded_rect(220, 250, 840, 190, 18, C_PANEL, border_color=C_BORDER, border_thickness=1, shadow=True)
                 self.draw_text("Nenhum jogo encontrado com esse filtro", W // 2, 295, self.font_lg, C_TEXT, align="center")
                 self.draw_text("Aperte [B] para limpar a busca ou use o menu acima.", W // 2, 345, self.font_md, C_MUTED, align="center")
             else:
-                card_w, card_h = 394, 252
-                gap_x, gap_y = 20, 18
-                start_x, start_y = 29, 122
-                end = min(len(self.items), self.scroll + self.visible_cards)
-                for slot_i, i in enumerate(range(self.scroll, end)):
+                # Horizontal carousel (up to 5 visible cards, full-bleed cover inside card, text outside below)
+                total_items = len(self.items)
+                end = min(total_items, self.scroll + self.visible_cards)
+                vis_indices = list(range(self.scroll, end))
+
+                sel_w, sel_h = 246, 360
+                unsel_w, unsel_h = 208, 306
+                gap_x = 12
+                base_y = 180
+
+                total_w = sum(
+                    sel_w if (self.focus_area == "GRID" and i == self.idx) else unsel_w
+                    for i in vis_indices
+                ) + max(0, len(vis_indices) - 1) * gap_x
+                cur_x = (W - total_w) // 2
+
+                # Left/right slide tabs ("abazinhas") when more items exist off-screen
+                if self.scroll > 0:
+                    self.draw_rounded_rect(12, 306, 50, 108, 16, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
+                    self.draw_text("<", 37, 332, self.font_lg, C_CYAN, align="center")
+                    self.draw_text(str(self.scroll), 37, 372, self.font_sm, C_MUTED, align="center")
+
+                rem_right = total_items - end
+                if rem_right > 0:
+                    self.draw_rounded_rect(W - 62, 306, 50, 108, 16, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
+                    self.draw_text(">", W - 37, 332, self.font_lg, C_CYAN, align="center")
+                    self.draw_text(f"+{rem_right}", W - 37, 372, self.font_sm, C_MUTED, align="center")
+
+                for i in vis_indices:
                     item = self.items[i]
-                    col = slot_i % self.grid_cols
-                    row = slot_i // self.grid_cols
-                    cx = start_x + col * (card_w + gap_x)
-                    cy = start_y + row * (card_h + gap_y)
                     selected = (self.focus_area == "GRID" and i == self.idx)
+                    card_w = sel_w if selected else unsel_w
+                    card_h = sel_h if selected else unsel_h
+                    cx = cur_x
+                    cy = base_y if selected else base_y + (sel_h - unsel_h) // 2
+                    cur_x += card_w + gap_x
 
                     self.draw_rounded_rect(
-                        cx, cy, card_w, card_h, 15,
-                        C_CARD_SEL if selected else C_CARD,
+                        cx, cy, card_w, card_h, 16 if selected else 13,
+                        (12, 15, 24, 255),
                         border_color=C_ACCENT if selected else C_BORDER,
-                        border_thickness=2 if selected else 1,
+                        border_thickness=3 if selected else 1,
                         shadow=True,
                     )
 
                     if item.get("is_load_more"):
-                        self.draw_rounded_rect(cx + 10, cy + 12, card_w - 20, 138, 12, C_ACCENT_SOFT, border_color=C_ACCENT, border_thickness=1)
-                        self.draw_text("+ MAIS", cx + card_w // 2, cy + 56, self.font_lg, C_TEXT, align="center")
-                        self.draw_text("Lote anterior do Telegram", cx + card_w // 2, cy + 96, self.font_sm, C_MUTED, align="center")
-                        self.draw_text(item["title"], cx + 14, cy + 164, self.font_md, C_TEXT, max_w=card_w - 28)
-                        btn_c = C_BADGE if self.loading_more else C_ACCENT
-                        btn_t = "CARREGANDO..." if self.loading_more else "[A] CARREGAR"
-                        self.draw_rounded_rect(cx + 14, cy + 208, card_w - 28, 32, 10, btn_c)
-                        self.draw_text(btn_t, cx + card_w // 2, cy + 214, self.font_sm, C_TEXT, align="center")
+                        self.draw_rounded_rect(cx + 4, cy + 4, card_w - 8, card_h - 8, 12, C_ACCENT_SOFT)
+                        self.draw_text("+ MAIS", cx + card_w // 2, cy + card_h // 2 - 14, self.font_lg, C_TEXT, align="center")
+                        self.draw_text("Carregar mais", cx + card_w // 2, cy + card_h + 10, self.font_sm, C_TEXT, max_w=card_w, align="center")
+                        self.draw_text("CARREGANDO..." if self.loading_more else "[A] ABRIR", cx + card_w // 2, cy + card_h + 34, self.font_sm, C_CYAN, max_w=card_w, align="center")
                         continue
 
-                    # Card Cover
-                    cov_x, cov_y, cov_w, cov_h = cx + 10, cy + 10, card_w - 20, 140
-                    self.draw_rounded_rect(cov_x, cov_y, cov_w, cov_h, 11, (12, 15, 22, 255))
+                    pad = 4 if selected else 2
+                    cov_x, cov_y = cx + pad, cy + pad
+                    cov_w = card_w - pad * 2
+                    cov_h = card_h - pad * 2
                     tex = self.get_cover_texture(item)
                     if tex:
                         tw, th = tex.size
-                        scale = min(cov_w / max(tw, 1), cov_h / max(th, 1))
+                        scale = max(cov_w / max(tw, 1), cov_h / max(th, 1))
                         dw, dh = int(tw * scale), int(th * scale)
-                        dx = cov_x + (cov_w - dw) // 2
-                        dy = cov_y + (cov_h - dh) // 2
-                        self.renderer.copy(tex, dstrect=(dx, dy, dw, dh))
+                        if dw >= cov_w and dh >= cov_h:
+                            src_w = int(cov_w / scale)
+                            src_h = int(cov_h / scale)
+                            sx = max(0, (tw - src_w) // 2)
+                            sy = max(0, (th - src_h) // 2)
+                            self.renderer.copy(tex, srcrect=(sx, sy, src_w, src_h), dstrect=(cov_x, cov_y, cov_w, cov_h))
+                        else:
+                            self.renderer.copy(tex, dstrect=(cov_x, cov_y, cov_w, cov_h))
                     else:
-                        self.draw_generic_cover(item, cov_x, cov_y, cov_w, cov_h, compact=True)
+                        self.draw_generic_cover(item, cov_x, cov_y, cov_w, cov_h, compact=not selected)
 
-                    # Floating Format Badge & Installed/Update Pill on Cover
-                    self.draw_rounded_rect(cov_x + 8, cov_y + 8, 66, 24, 12, (14, 17, 23, 220), border_color=C_BORDER, border_thickness=1)
-                    self.draw_text(item["ext"], cov_x + 41, cov_y + 11, self.font_sm, C_TEXT, align="center")
-                    if item.get("installed") and item.get("is_update"):
-                        self.draw_rounded_rect(cov_x + cov_w - 92, cov_y + 8, 84, 24, 12, C_YELLOW)
-                        self.draw_text("UPDATE", cov_x + cov_w - 50, cov_y + 11, self.font_sm, (12, 15, 22, 255), align="center")
-                    elif item.get("installed"):
-                        self.draw_rounded_rect(cov_x + cov_w - 84, cov_y + 8, 76, 24, 12, C_GREEN)
-                        self.draw_text("NO SD", cov_x + cov_w - 46, cov_y + 11, self.font_sm, C_TEXT, align="center")
-                    elif item.get("is_update"):
-                        self.draw_rounded_rect(cov_x + cov_w - 92, cov_y + 8, 84, 24, 12, C_ACCENT)
-                        self.draw_text("FIX/UPD", cov_x + cov_w - 50, cov_y + 11, self.font_sm, C_TEXT, align="center")
-
-                    # Card Title (2 wrapped lines)
-                    self.draw_text_wrapped(item["title"], cx + 14, cy + 158, self.font_md, C_TEXT, max_w=card_w - 28, max_lines=2, line_h=24)
-
-                    # Bottom Metadata + Action Pill
+                    # Game name + description/metadata outside below the card
+                    title_y = cy + card_h + 8
+                    self.draw_text(
+                        item["title"], cx + card_w // 2, title_y,
+                        self.font_md if selected else self.font_sm,
+                        C_TEXT if selected else C_MUTED,
+                        max_w=card_w, align="center",
+                    )
                     sz_val = item.get("size", 0)
                     det_c = self.details_cache.get(item["id"])
-                    sz_str = det_c["size_str"] if det_c else (format_size(sz_val) if sz_val > 0 else "Drive")
-                    dt_str = det_c["date_str"] if det_c else item.get("date_str", "-")
-                    self.draw_text(f"{sz_str}  •  {dt_str}", cx + 14, cy + 217, self.font_sm, C_YELLOW if sz_val > 0 or det_c else C_MUTED, max_w=240)
-
-                    if item.get("installed") and item.get("is_update"):
-                        self.draw_rounded_rect(cx + card_w - 116, cy + 212, 102, 28, 14, C_YELLOW)
-                        self.draw_text("ATUALIZAR", cx + card_w - 65, cy + 217, self.font_sm, (12, 15, 22, 255), align="center")
-                    elif item.get("installed"):
-                        self.draw_rounded_rect(cx + card_w - 116, cy + 212, 102, 28, 14, C_GREEN_DARK, border_color=C_GREEN, border_thickness=1)
-                        self.draw_text("INSTALADO", cx + card_w - 65, cy + 217, self.font_sm, C_GREEN, align="center")
+                    sz_str = det_c["size_str"] if det_c else (format_size(sz_val) if sz_val > 0 else item.get("ext", "PORT"))
+                    ver_str = item.get("version") or item.get("date_str", "-")
+                    if item.get("installed"):
+                        sub_str = f"Instalado  •  {sz_str}"
+                        sub_col = C_GREEN
                     else:
-                        pill_bg = C_GREEN if selected else C_BADGE
-                        pill_txt = "[A] BAIXAR" if selected else "ABRIR"
-                        self.draw_rounded_rect(cx + card_w - 116, cy + 212, 102, 28, 14, pill_bg)
-                        self.draw_text(pill_txt, cx + card_w - 65, cy + 217, self.font_sm, C_TEXT, align="center")
+                        sub_str = f"{sz_str}  •  v{ver_str}"
+                        sub_col = C_CYAN if selected else C_MUTED
+                    self.draw_text(
+                        sub_str, cx + card_w // 2, title_y + (26 if selected else 22),
+                        self.font_sm, sub_col, max_w=card_w, align="center",
+                    )
 
-            if self.state == "CONFIRM" and self.items:
+                # Selected game spotlight bar below the carousel
                 cur = self.items[self.idx]
-                det = self.get_item_details(cur)
-                is_inst = cur.get("installed")
-                self.draw_rounded_rect(100, 96, 1080, 540, 20, (16, 20, 29, 255), border_color=C_GREEN if is_inst else C_ACCENT, border_thickness=2, shadow=True)
-
-                cov_box = (132, 130, 420, 240)
-                self.draw_rounded_rect(*cov_box, 14, (12, 15, 22, 255), border_color=C_BORDER, border_thickness=1)
-                tex = self.get_cover_texture(cur)
-                if tex:
-                    tw, th = tex.size
-                    scale = min(416 / max(tw, 1), 236 / max(th, 1))
-                    dw, dh = int(tw * scale), int(th * scale)
-                    dx = 132 + (420 - dw) // 2
-                    dy = 130 + (240 - dh) // 2
-                    self.renderer.copy(tex, dstrect=(dx, dy, dw, dh))
+                self.draw_rounded_rect(76, 600, W - 152, 46, 12, C_PANEL, border_color=C_ACCENT if self.focus_area == "GRID" else C_BORDER, border_thickness=1, shadow=True)
+                if not cur.get("is_load_more"):
+                    sz_val = cur.get("size", 0)
+                    det_c = self.details_cache.get(cur["id"])
+                    sz_str = det_c["size_str"] if det_c else (format_size(sz_val) if sz_val > 0 else cur.get("ext", "PORT"))
+                    plat_txt = cur.get("platform") or "TrimUI Smart Pro"
+                    ver_txt = cur.get("version") or "1.0"
+                    cur_src_tag = f"  •  {cur.get('source_label')}" if (self.search_query.strip() and cur.get("source_label")) else ""
+                    spot_info = f"{cur['title']}   •   {plat_txt}  •  v{ver_txt}  •  {sz_str}{cur_src_tag}"
+                    self.draw_text(spot_info, 96, 613, self.font_md, C_TEXT, max_w=W - 340)
+                    self.draw_text(f"{self.idx + 1} / {total_items}", W - 96, 613, self.font_md, C_CYAN, align="right")
                 else:
-                    self.draw_generic_cover(cur, *cov_box)
+                    self.draw_text("Carregar mais jogos desta fonte", 96, 613, self.font_md, C_TEXT, max_w=W - 340)
+                    self.draw_text(f"{self.idx + 1} / {total_items}", W - 96, 613, self.font_md, C_CYAN, align="right")
 
-                self.draw_rounded_rect(132, 386, 420, 38, 12, C_BADGE)
-                self.draw_text(f"Fonte: {src_label}", 342, 396, self.font_sm, C_YELLOW, max_w=400, align="center")
+        elif self.state == "CONFIRM" and self.items:
+            cur = self.items[self.idx]
+            det = self.get_item_details(cur)
+            is_inst = cur.get("installed")
+            is_upd = cur.get("is_update")
+            sz_txt = det["size_str"] if det else (format_size(cur.get("size", 0)) if cur.get("size", 0) > 0 else "...")
 
-                self.draw_text_wrapped(cur["title"], 584, 130, self.font_lg, C_TEXT, max_w=560, max_lines=2, line_h=34)
-                self.draw_text(f"Arquivo: {cur['name']}", 584, 212, self.font_sm, C_MUTED, max_w=560)
-                if det:
-                    self.draw_text(f"Tamanho Total: {det['size_str']}    •    Data: {det['date_str']}", 584, 248, self.font_md, C_YELLOW, max_w=560)
-                    parts_preview = ", ".join(det["parts"][:3]) + ("..." if len(det["parts"]) > 3 else "")
-                    self.draw_text(f"Partes ({len(det['parts'])}): {parts_preview}", 584, 286, self.font_sm, C_MUTED, max_w=560)
-                else:
-                    self.draw_text("Obtendo tamanho e detalhes...", 584, 248, self.font_md, C_MUTED, max_w=560)
+            self.draw_text(cur["title"], 44, 84, self.font_lg, C_TEXT, max_w=1180)
+            plat_txt = cur.get("platform") or "TrimUI Smart Pro"
+            cur_src_lbl = cur.get("source_label") or src_label
+            self.draw_text(f"{plat_txt}  •  CrossMix  •  {sz_txt}  •  {cur_src_lbl}", 44, 118, self.font_sm, C_MUTED, max_w=1180)
 
-                is_inst = cur.get("installed")
-                is_upd = cur.get("is_update")
-                cap_txt = (cur.get("caption") or "").replace("\n", " ").strip()
-                if cap_txt:
-                    self.draw_text_wrapped(cap_txt, 584, 316, self.font_sm, C_TEXT, max_w=560, max_lines=2, line_h=22)
+            # Left: Large Cover + Metadata Pills
+            cov_box = (44, 154, 440, 290)
+            self.draw_rounded_rect(*cov_box, 16, (12, 15, 24, 255), border_color=C_ACCENT, border_thickness=2, shadow=True)
+            tex = self.get_cover_texture(cur)
+            if tex:
+                tw, th = tex.size
+                scale = min(432 / max(tw, 1), 282 / max(th, 1))
+                dw, dh = int(tw * scale), int(th * scale)
+                dx = 44 + (440 - dw) // 2
+                dy = 154 + (290 - dh) // 2
+                self.renderer.copy(tex, dstrect=(dx, dy, dw, dh))
+            else:
+                self.draw_generic_cover(cur, *cov_box)
 
-                if is_inst and is_upd:
-                    st_bg = (52, 42, 16, 255)
-                    st_bd = C_YELLOW
-                    st_txt = "Melhoria detectada! Atualiza por cima preservando seus saves."
-                    st_col = C_YELLOW
-                elif is_inst:
-                    st_bg = C_GREEN_DARK
-                    st_bd = C_GREEN
-                    st_txt = "Ja instalado no SD ([X] para atualizar/reinstalar por cima)"
-                    st_col = C_GREEN
-                elif is_upd:
-                    st_bg = C_ACCENT_SOFT
-                    st_bd = C_ACCENT
-                    st_txt = "Arquivo de melhoria/fix — sera instalado normalmente no SD"
-                    st_col = C_TEXT
-                else:
-                    st_bg = C_ACCENT_SOFT
-                    st_bd = C_ACCENT
-                    st_txt = "Pronto para baixar e instalar no Trimui"
-                    st_col = C_TEXT
-                self.draw_rounded_rect(584, 374, 560, 44, 12, st_bg, border_color=st_bd, border_thickness=1)
-                self.draw_text(st_txt, 602, 387, self.font_sm, st_col, max_w=524)
+            pills = [
+                (44, 464, 214, f"Tipo: {cur.get('kind', cur.get('ext', 'Port'))}"),
+                (270, 464, 214, f"Plataforma: {plat_txt[:14]}"),
+                (44, 512, 214, f"Tamanho: {sz_txt}"),
+                (270, 512, 214, f"Versao: {cur.get('version', '1.0')}"),
+            ]
+            for px, py, pw, ptxt in pills:
+                self.draw_rounded_rect(px, py, pw, 36, 10, C_PANEL, border_color=C_BORDER, border_thickness=1)
+                self.draw_text(ptxt, px + 14, py + 9, self.font_sm, C_TEXT, max_w=pw - 24)
 
-                if is_inst and is_upd:
-                    self.draw_rounded_rect(584, 536, 330, 56, 14, C_YELLOW)
-                    self.draw_text("[A] Atualizar Port", 749, 552, self.font_md, (12, 15, 22, 255), align="center")
-                    self.draw_rounded_rect(934, 536, 210, 56, 14, C_BADGE)
-                    self.draw_text("[B] Voltar", 1039, 552, self.font_md, C_TEXT, align="center")
-                elif is_inst:
-                    self.draw_rounded_rect(584, 536, 330, 56, 14, C_ACCENT)
-                    self.draw_text("[X] Reinstalar / Atualizar", 749, 552, self.font_md, C_TEXT, align="center")
-                    self.draw_rounded_rect(934, 536, 210, 56, 14, C_BADGE)
-                    self.draw_text("[B] Voltar", 1039, 552, self.font_md, C_TEXT, align="center")
-                else:
-                    self.draw_rounded_rect(584, 536, 330, 56, 14, C_GREEN)
-                    self.draw_text("[A] Baixar e Instalar", 749, 552, self.font_md, C_TEXT, align="center")
-                    self.draw_rounded_rect(934, 536, 210, 56, 14, C_BADGE)
-                    self.draw_text("[B] Voltar", 1039, 552, self.font_md, C_TEXT, align="center")
+            # Right: Confirmar Download Panel + Description
+            self.draw_rounded_rect(514, 154, 722, 310, 18, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
+            self.draw_text("Confirmar Download", 548, 178, self.font_lg, C_TEXT)
+            self.draw_text_wrapped(
+                f"Deseja baixar {cur['title']} para o seu Trimui Smart Pro?",
+                548, 224, self.font_md, C_TEXT, max_w=654, max_lines=2, line_h=28,
+            )
+            self.draw_text(
+                f"Tamanho do arquivo: {sz_txt}  |  Armazenamento disponivel: {free_gb:.1f} GB",
+                548, 290, self.font_sm, C_MUTED, max_w=654,
+            )
+            self.draw_text(f"Local: {SD_ROOT}/  •  Arquivo: {cur['name']}", 548, 318, self.font_sm, C_MUTED, max_w=654)
 
-        elif self.state == "PROGRESS":
-            self.draw_rounded_rect(200, 200, 880, 290, 20, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
+            if is_inst and is_upd:
+                btn_bg, btn_txt, btn_fg = C_YELLOW, "[A] Atualizar Agora", (12, 15, 22, 255)
+            elif is_inst:
+                btn_bg, btn_txt, btn_fg = C_ACCENT, "[X] Reinstalar Agora", C_TEXT
+            else:
+                btn_bg, btn_txt, btn_fg = C_CYAN, "[A] Baixar Agora", (12, 15, 22, 255)
+
+            self.draw_rounded_rect(548, 378, 310, 56, 14, btn_bg, border_color=C_TEXT, border_thickness=1)
+            self.draw_text(btn_txt, 703, 395, self.font_md, btn_fg, align="center")
+            self.draw_rounded_rect(880, 378, 210, 56, 14, C_CARD, border_color=C_BORDER, border_thickness=1)
+            self.draw_text("[B] Cancelar", 985, 395, self.font_md, C_TEXT, align="center")
+
+            cap_txt = (cur.get("caption") or "").replace("\n", " ").strip()
+            if cap_txt:
+                self.draw_text_wrapped(cap_txt, 514, 484, self.font_sm, C_MUTED, max_w=722, max_lines=4, line_h=24)
+
+        elif self.state == "PROGRESS" and self.items:
+            cur = self.items[self.idx]
+            sz_txt = format_size(cur.get("size", 0)) if cur.get("size", 0) > 0 else "-"
+            plat_txt = cur.get("platform") or "TrimUI Smart Pro"
+
+            self.draw_text(cur["title"], 44, 84, self.font_lg, C_TEXT, max_w=1180)
+            self.draw_text(f"{plat_txt}  •  CrossMix  •  {sz_txt}  •  {src_label}", 44, 118, self.font_sm, C_MUTED, max_w=1180)
+
+            cov_box = (44, 154, 440, 290)
+            self.draw_rounded_rect(*cov_box, 16, (12, 15, 24, 255), border_color=C_ACCENT, border_thickness=2, shadow=True)
+            tex = self.get_cover_texture(cur)
+            if tex:
+                tw, th = tex.size
+                scale = min(432 / max(tw, 1), 282 / max(th, 1))
+                dw, dh = int(tw * scale), int(th * scale)
+                dx = 44 + (440 - dw) // 2
+                dy = 154 + (290 - dh) // 2
+                self.renderer.copy(tex, dstrect=(dx, dy, dw, dh))
+            else:
+                self.draw_generic_cover(cur, *cov_box)
+
             with self.lock:
                 step = self.progress_step
                 pct = self.progress_pct
                 detail = self.progress_detail
-            self.draw_text(step, W // 2, 232, self.font_lg, C_TEXT, align="center")
-            self.draw_rounded_rect(260, 298, 760, 34, 17, (14, 17, 23, 255), border_color=C_BORDER, border_thickness=1)
-            fill_w = int(756 * max(0.0, min(100.0, pct)) / 100.0)
+
+            self.draw_rounded_rect(514, 154, 722, 310, 18, C_PANEL, border_color=C_CYAN, border_thickness=2, shadow=True)
+            self.draw_text(step or "Baixando Jogo...", 548, 178, self.font_lg, C_CYAN, max_w=654)
+            self.draw_text(f"Processando {cur['title']} para o seu Trimui Smart Pro", 548, 224, self.font_md, C_TEXT, max_w=654)
+
+            self.draw_rounded_rect(548, 276, 560, 24, 12, (12, 15, 24, 255), border_color=C_BORDER, border_thickness=1)
+            fill_w = int(556 * max(0.0, min(100.0, pct)) / 100.0)
             if fill_w > 4:
-                self.draw_rounded_rect(262, 300, fill_w, 30, 15, C_GREEN)
-            self.draw_text(detail, W // 2, 354, self.font_md, C_MUTED, align="center", max_w=820)
-            self.draw_rounded_rect(490, 412, 300, 50, 14, C_BADGE, border_color=C_BORDER, border_thickness=1)
-            self.draw_text("[B] Cancelar", W // 2, 425, self.font_md, C_TEXT, align="center")
+                self.draw_rounded_rect(550, 278, fill_w, 20, 10, C_ACCENT)
+            self.draw_text(f"{int(pct)}%", 1130, 275, self.font_lg, C_TEXT)
+
+            self.draw_text(detail, 548, 322, self.font_sm, C_MUTED, max_w=654)
+            self.draw_rounded_rect(548, 386, 260, 50, 14, C_CARD, border_color=C_BORDER, border_thickness=1)
+            self.draw_text("[B] Cancelar Download", 678, 400, self.font_md, C_TEXT, align="center")
 
         elif self.state == "DONE":
             self.draw_rounded_rect(220, 210, 840, 270, 20, C_PANEL, border_color=C_GREEN, border_thickness=2, shadow=True)
@@ -2755,68 +3622,84 @@ class AppGUI:
                 self.draw_text("Muitos downloads recentes. Aguarde ate 24h ou use o Telegram.", W // 2, 366, self.font_sm, C_YELLOW, align="center", max_w=860)
             self.draw_rounded_rect(220, 416, 300, 52, 14, C_ACCENT)
             self.draw_text("[A] Trocar Canal / Fonte", 370, 430, self.font_md, C_TEXT, align="center")
-            self.draw_rounded_rect(545, 416, 260, 52, 14, C_GREEN_DARK, border_color=C_GREEN, border_thickness=1)
+            self.draw_rounded_rect(545, 416, 260, 52, 14, C_CYAN_DARK, border_color=C_CYAN, border_thickness=1)
             self.draw_text("[X] Tentar de Novo", 675, 430, self.font_md, C_TEXT, align="center")
             self.draw_rounded_rect(830, 416, 230, 52, 14, C_BADGE)
-            self.draw_text("[B] Voltar / Sair", 945, 430, self.font_md, C_TEXT, align="center")
+            self.draw_text("[B] Voltar", 945, 430, self.font_md, C_TEXT, align="center")
 
         elif self.state == "SOURCES":
-            self.draw_rounded_rect(140, 120, 1000, 520, 20, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
-            self.draw_text("Canais e Fontes de Ports", W // 2, 144, self.font_lg, C_TEXT, align="center")
-            self.draw_text("Escolha um canal/grupo do Telegram, seus Salvos ou o Google Drive", W // 2, 180, self.font_sm, C_MUTED, align="center")
+            self.draw_rounded_rect(140, 104, 1000, 536, 20, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
+            self.draw_text("Canais e Fontes de Ports", W // 2, 128, self.font_lg, C_TEXT, align="center")
+            self.draw_text("Adicione pelo Telegram ou Google Drive, ou selecione uma fonte salva", W // 2, 164, self.font_sm, C_MUTED, align="center")
 
-            total_rows = len(self.sources) + 1
+            total_rows = len(self.sources) + 2
             max_vis = 6
             start_i = max(0, min(self.source_menu_idx - max_vis + 1, max(0, total_rows - max_vis)))
             end_i = min(total_rows, start_i + max_vis)
             for r_i, s_i in enumerate(range(start_i, end_i)):
-                ry = 216 + r_i * 64
+                ry = 200 + r_i * 64
                 sel = (s_i == self.source_menu_idx)
-                is_add = (s_i == 0)
-                bg = C_ACCENT if sel else (C_GREEN_DARK if is_add else C_CARD)
+                is_add = s_i in (0, 1)
+                bg = C_ACCENT if sel else (C_CYAN_DARK if is_add else C_CARD)
                 self.draw_rounded_rect(
                     180, ry, 920, 54, 12, bg,
-                    border_color=C_TEXT if sel else (C_GREEN if is_add else C_BORDER),
+                    border_color=C_TEXT if sel else (C_CYAN if is_add else C_BORDER),
                     border_thickness=2 if sel else 1,
                 )
-                if is_add:
-                    self.draw_text("+ Adicionar Novo Grupo ou Canal do Telegram (t.me / @canal)", 204, ry + 15, self.font_md, C_TEXT, max_w=870)
+                if s_i == 0:
+                    self.draw_text("+ Adicionar pelo Telegram (t.me / @canal)", 204, ry + 15, self.font_md, C_TEXT, max_w=870)
+                elif s_i == 1:
+                    self.draw_text("+ Adicionar pelo Google Drive (link ou ID da pasta)", 204, ry + 15, self.font_md, C_TEXT, max_w=870)
                 else:
-                    s_obj = self.sources[s_i - 1]
-                    kind_tag = "DRIVE" if s_obj["kind"] == "drive" else ("SALVOS" if s_obj["chat"] == "me" else "CANAL")
-                    tag_col = C_YELLOW if s_obj["kind"] == "drive" else C_ACCENT_SOFT
+                    s_obj = self.sources[s_i - 2]
+                    if s_obj["kind"] == "mc_store":
+                        kind_tag, tag_col = "SITE", C_ACCENT_SOFT
+                    elif s_obj["kind"] == "drive":
+                        kind_tag, tag_col = "DRIVE", C_YELLOW
+                    elif s_obj["chat"] == "me":
+                        kind_tag, tag_col = "SALVOS", C_CYAN_DARK
+                    else:
+                        kind_tag, tag_col = "CANAL", C_CYAN_DARK
                     self.draw_rounded_rect(196, ry + 12, 86, 30, 10, tag_col)
                     self.draw_text(kind_tag, 239, ry + 18, self.font_sm, C_TEXT, align="center")
                     self.draw_text(s_obj["label"], 298, ry + 15, self.font_md, C_TEXT, max_w=490)
                     tags = []
-                    if (s_i - 1) == self.source_idx:
+                    if (s_i - 2) == self.source_idx:
                         tags.append("ATIVO")
                     if s_obj.get("removable"):
                         tags.append("[Y] Remover")
                     if tags:
-                        self.draw_text("  •  ".join(tags), 1076, ry + 18, self.font_sm, C_GREEN if (s_i - 1) == self.source_idx else C_MUTED, align="right")
+                        self.draw_text("  •  ".join(tags), 1076, ry + 18, self.font_sm, C_GREEN if (s_i - 2) == self.source_idx else C_MUTED, align="right")
 
         elif self.state == "SEARCH":
             is_add_src = (self.kb_mode == "ADD_SOURCE")
-            self.draw_rounded_rect(140, 118, 1000, 526, 20, C_PANEL, border_color=C_GREEN if is_add_src else C_ACCENT, border_thickness=2, shadow=True)
-            kb_title = "Adicionar Grupo ou Canal do Telegram" if is_add_src else f"Buscar Port em {src_label}"
-            self.draw_text(kb_title, W // 2, 136, self.font_lg, C_TEXT, align="center")
-
-            self.draw_rounded_rect(180, 178, 920, 48, 12, (12, 15, 22, 255), border_color=C_BORDER, border_thickness=1)
+            self.draw_rounded_rect(140, 104, 1000, 536, 20, C_PANEL, border_color=C_CYAN if is_add_src else C_ACCENT, border_thickness=2, shadow=True)
             if is_add_src:
-                q_disp = self.source_input if self.source_input else "Ex: @trimuiports ou t.me/trimuiports ou -100..."
+                kb_title = "Adicionar Pasta do Google Drive" if self.add_source_kind == "drive" else "Adicionar Grupo ou Canal do Telegram"
+            else:
+                kb_title = f"Buscar Port em {src_label}"
+            self.draw_text(kb_title, W // 2, 124, self.font_lg, C_TEXT, align="center")
+
+            self.draw_rounded_rect(180, 166, 920, 48, 12, (12, 15, 22, 255), border_color=C_BORDER, border_thickness=1)
+            if is_add_src:
+                placeholder = (
+                    "Ex: drive.google.com/drive/folders/1ABC... ou ID da pasta"
+                    if self.add_source_kind == "drive"
+                    else "Ex: @trimuiports ou t.me/trimuiports ou -100..."
+                )
+                q_disp = self.source_input if self.source_input else placeholder
                 q_col = C_TEXT if self.source_input else C_MUTED
-                self.draw_text(q_disp, 200, 190, self.font_md, q_col, max_w=880)
+                self.draw_text(q_disp, 200, 178, self.font_md, q_col, max_w=880)
                 if self.source_error:
-                    self.draw_text(self.source_error, W // 2, 230, self.font_sm, C_RED, align="center", max_w=920)
+                    self.draw_text(self.source_error, W // 2, 220, self.font_sm, C_RED, align="center", max_w=920)
             else:
                 q_disp = self.search_query if self.search_query else "Digite o nome do jogo..."
                 q_col = C_TEXT if self.search_query else C_MUTED
-                self.draw_text(q_disp, 200, 190, self.font_md, q_col, max_w=700)
-                self.draw_text(f"{len(self.items)} encontrado(s)", 1080, 193, self.font_sm, C_GREEN if self.items else C_RED, align="right")
+                self.draw_text(q_disp, 200, 178, self.font_md, q_col, max_w=700)
+                self.draw_text(f"{len(self.items)} encontrado(s)", 1080, 181, self.font_sm, C_GREEN if self.items else C_RED, align="right")
 
             rows = self.kb_rows_source if is_add_src else self.kb_rows
-            start_y = 252 if is_add_src else 264
+            start_y = 244 if is_add_src else 254
             row_step = 70 if is_add_src else 74
             key_h = 56 if is_add_src else 60
             for r_i, row in enumerate(rows):
@@ -2828,37 +3711,35 @@ class AppGUI:
                 for c_i, key in enumerate(row):
                     kx = 180 + c_i * (key_w + gap)
                     sel = (r_i == self.kb_row and c_i == self.kb_col)
-                    bg = C_ACCENT if sel else (C_GREEN if key == "OK" else C_BADGE)
+                    disp_key = key.upper() if (is_add_src and self.kb_caps and key.isalpha() and len(key) == 1) else key
+                    if key == "CAPS" and is_add_src and self.kb_caps:
+                        disp_key = "CAPS *"
+                    bg = C_ACCENT if sel else (C_GREEN if (key == "OK" or (key == "CAPS" and is_add_src and self.kb_caps)) else C_BADGE)
                     self.draw_rounded_rect(kx, ky, key_w, key_h, 11, bg, border_color=C_TEXT if sel else None, border_thickness=2 if sel else 0)
-                    self.draw_text(key, kx + key_w // 2, ky + (key_h - 22) // 2, self.font_sm if len(key) > 2 else self.font_md, C_TEXT, align="center")
+                    self.draw_text(disp_key, kx + key_w // 2, ky + (key_h - 22) // 2, self.font_sm if len(disp_key) > 2 else self.font_md, C_TEXT, align="center")
 
-        # Bottom Legend
+        # Bottom Legend + TRIMUI SMART PRO badge
         self.draw_rect(0, 662, W, 58, C_TOPBAR)
         self.draw_rect(0, 662, W, 1, C_BORDER)
-        if self.state == "SOURCES":
-            legend = "[Cima/Baixo] Navegar   [A] Abrir / Adicionar Canal   [Y] Remover   [B] Voltar"
+        if self.state == "HOME":
+            legend = "[D-Pad] Navegar   [A] Selecionar   [SELECT] Fontes (TG / Drive)   [B] Sair"
+        elif self.state == "SOURCES":
+            legend = "[Cima/Baixo] Navegar   [A] Abrir / Adicionar   [Y] Remover   [B] Voltar"
         elif self.state == "SEARCH":
-            legend = "[D-Pad] Mover Tecla    [A] Digitar / OK    [B / Y] Voltar"
+            legend = "[D-Pad] Mover Tecla   [A] Digitar / OK   [B / Y] Voltar"
         elif self.state == "CONFIRM":
-            legend = "[A] Baixar e Instalar    [B] Voltar para Loja"
+            legend = "[D-Pad] Navegar   [A] Baixar Agora   [B] Cancelar / Voltar"
         elif self.state == "PROGRESS":
-            legend = "[B] Cancelar operacao    [Power] Apagar Tela (Standby)"
+            legend = "[B] Cancelar Download   [Power] Apagar Tela (Standby)"
         else:
-            b_txt = "[B] Limpar Busca" if self.search_query else "[B] Sair"
-            legend = f"[D-Pad] Loja & Menu Topo   [A] Abrir   [Y] Buscar   [X] Atualizar   [SELECT / L2] Canais   {b_txt}"
-        self.draw_text(
-            legend,
-            W // 2,
-            682,
-            self.font_sm,
-            C_MUTED,
-            align="center",
-        )
+            b_txt = "[B] Limpar Busca" if self.search_query else "[B] Voltar"
+            legend = f"[D-Pad] Navegar   [A] Baixar   [Y] Buscar   [X] Atualizar   [SELECT] Fontes   {b_txt}"
+        self.draw_text(legend, 28, 682, self.font_sm, C_MUTED, max_w=960)
+        self.draw_text("TRIMUI SMART PRO", W - 28, 682, self.font_sm, C_CYAN, align="right")
 
         self.renderer.present()
 
     def run(self):
-        self.start_fetch_list()
         try:
             while self.running:
                 for event in sdl2.ext.get_events():
@@ -2892,6 +3773,8 @@ class AppGUI:
             self.evdev.close()
             self.text_cache.clear()
             self.cover_cache.clear()
+            self.bg_tex = None
+            self.bg_home_tex = None
             self.font_lg = None
             self.font_md = None
             self.font_sm = None

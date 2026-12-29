@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import glob
 import html
+import json
 import os
 import re
 import select
@@ -15,9 +16,9 @@ import tty
 import urllib.error
 import urllib.request
 
-DRIVE_FOLDER_ID = "1MQfg2nV8Dctg6suejbnNL9vKwfzPwBju"
-DRIVE_FOLDER_URL = f"https://drive.google.com/drive/folders/{DRIVE_FOLDER_ID}"
 SD_ROOT = "/mnt/SDCARD"
+APP_DIR = os.path.join(SD_ROOT, "Apps", "BaixarPort")
+DRIVE_SOURCES_PATH = os.path.join(APP_DIR, "drive_sources.json")
 TMP_ROOT = os.path.join(SD_ROOT, "Data", "ports", "_baixarport_tmp")
 SEVEN_ZZ = os.path.join(SD_ROOT, "System", "bin", "7zz")
 USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64)"
@@ -178,13 +179,28 @@ def decode_drive_name(raw_name):
     return html.unescape(s)
 
 
-def fetch_drive_files():
-    req = urllib.request.Request(DRIVE_FOLDER_URL, headers={"User-Agent": USER_AGENT})
+def load_first_drive_folder_id():
+    if not os.path.isfile(DRIVE_SOURCES_PATH):
+        return None
+    try:
+        with open(DRIVE_SOURCES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list) and data:
+            fid = str(data[0].get("folder_id") or "").strip()
+            return fid or None
+    except Exception:
+        pass
+    return None
+
+
+def fetch_drive_files(folder_id):
+    folder_url = f"https://drive.google.com/drive/folders/{folder_id}"
+    req = urllib.request.Request(folder_url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=25, context=SSL_CTX) as resp:
         raw = resp.read().decode("utf-8", "ignore")
 
     unesc = raw.replace("\\x22", '"').replace("\\x5b", "[").replace("\\x5d", "]")
-    pattern = rf'"([a-zA-Z0-9_-]{{25,45}})",\["{re.escape(DRIVE_FOLDER_ID)}"\],"([^"]+\.(?:zip|rar|7z))"'
+    pattern = rf'"([a-zA-Z0-9_-]{{25,45}})",\["{re.escape(folder_id)}"\],"([^"]+\.(?:zip|rar|7z))"'
     matches = re.findall(pattern, unesc, re.IGNORECASE)
 
     seen = set()
@@ -501,9 +517,16 @@ def process_install(item):
 
 
 def main():
+    folder_id = load_first_drive_folder_id()
+    if not folder_id:
+        draw_header("Google Drive nao configurado", "")
+        print(f"{YELLOW}Nenhuma pasta do Google Drive adicionada.{RESET}")
+        print(f"{YELLOW}Abra o app grafico e adicione uma pasta em Fontes.{RESET}")
+        wait_any_key("Pressione qualquer tecla para sair...")
+        return
     draw_header("Conectando ao Google Drive...", "Buscando lista de ports...")
     try:
-        items = fetch_drive_files()
+        items = fetch_drive_files(folder_id)
     except Exception as e:
         print(f"{RED}Erro ao acessar Google Drive: {e}{RESET}")
         print(f"{YELLOW}Verifique se o Wi-Fi do Trimui esta conectado.{RESET}")
@@ -557,7 +580,7 @@ def main():
         elif k == "r":
             draw_header("Atualizando lista...", "Conectando ao Google Drive...")
             try:
-                items = fetch_drive_files()
+                items = fetch_drive_files(folder_id)
                 total = len(items)
                 idx = min(idx, max(0, total - 1))
             except Exception as e:

@@ -6,5 +6,9 @@ _baixarport_tmp/
 Thumbs.db
 telegram_config.json
 telegram_sources.json
+drive_sources.json
+trimui-store.key
+trimui-admin.key
+gofile.key
 *.session
 *.session-journal
