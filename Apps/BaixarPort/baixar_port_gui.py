@@ -12,6 +12,7 @@ import html
 import json
 import logging
 import os
+import py_compile
 import re
 import select
 import shutil
@@ -39,6 +40,8 @@ if os.path.isdir(LIBS_DIR) and LIBS_DIR not in sys.path:
 TG_CONFIG_PATH = os.path.join(APP_DIR, "telegram_config.json")
 TG_SOURCES_PATH = os.path.join(APP_DIR, "telegram_sources.json")
 DRIVE_SOURCES_PATH = os.path.join(APP_DIR, "drive_sources.json")
+DEFAULT_TG_CHAT = "@trimui_smart_pro_brasil/194"
+DEFAULT_TG_LABEL = "@trimui_smart_pro_brasil #194"
 MC_STORE_ENDPOINT = "https://zzggbdfcndfwdunphupw.supabase.co/functions/v1/mc-store"
 MC_ADMIN_ENDPOINT = "https://zzggbdfcndfwdunphupw.supabase.co/functions/v1/mc-admin"
 MC_STORE_KEY_PATH = os.path.join(APP_DIR, "trimui-store.key")
@@ -54,8 +57,11 @@ if not os.path.isfile(FONT_PATH):
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64)"
 W, H = 1280, 720
-APP_VERSION = "1.0.0"
-APP_BUILD = 1
+APP_VERSION = "1.1.0"
+APP_BUILD = 2
+UPDATE_REPO_RAW = "https://raw.githubusercontent.com/RhuanFelipe/Trimui-App-down-unistall/main/Apps/BaixarPort"
+UPDATE_FILES = ("baixar_port_gui.py", "baixar_port.py", "config.json", "version.json", "launch.sh", "run.sh")
+JUST_UPDATED_PATH = os.path.join(APP_DIR, ".just_updated")
 
 TITLE_OVERRIDES = {
     "berserkboy": "Berserk Boy",
@@ -2125,14 +2131,19 @@ class AppGUI:
         self.has_more = False
         self.next_offset_id = 0
 
-        self.state = "HOME"  # HOME, LOADING, LIST, CONFIRM, SEARCH, SOURCES, PROGRESS, DONE, ERROR
+        self.state = "HOME"  # HOME, LOADING, LIST, CONFIRM, SEARCH, SOURCES, PROGRESS, APP_UPDATE, DONE, ERROR
         self.status_msg = "Pronto"
         self.error_msg = ""
         self.progress_step = ""
         self.progress_pct = 0.0
         self.progress_detail = ""
+        self.app_update_info = None
+        self.app_update_checking = False
+        self.app_update_status = ""
+        self.just_updated_banner = self._consume_just_updated_banner()
         self.lock = threading.Lock()
         self.cancel_event = threading.Event()
+        self.start_check_app_update(manual=False)
         self.active_proc = None
         self.install_seq = 0
         self.screen_off = False
@@ -2452,6 +2463,140 @@ class AppGUI:
                 return i
         return None
 
+    def _consume_just_updated_banner(self):
+        if not os.path.isfile(JUST_UPDATED_PATH):
+            return ""
+        try:
+            with open(JUST_UPDATED_PATH, "r", encoding="utf-8") as f:
+                info = json.load(f)
+            os.remove(JUST_UPDATED_PATH)
+            ver = str(info.get("version") or APP_VERSION).strip()
+            bld = info.get("build") or APP_BUILD
+            chg = str(info.get("changelog") or "").strip()
+            if chg:
+                return f"App atualizado para v{ver} (build {bld}): {chg}"
+            return f"Aplicativo atualizado com sucesso para v{ver} (build {bld})!"
+        except Exception:
+            try:
+                os.remove(JUST_UPDATED_PATH)
+            except Exception:
+                pass
+            return f"Aplicativo atualizado para v{APP_VERSION} (build {APP_BUILD})!"
+
+    def start_check_app_update(self, manual=False):
+        with self.lock:
+            if self.app_update_checking:
+                return
+            self.app_update_checking = True
+            if manual:
+                self.app_update_status = "Verificando atualizacao do app..."
+        threading.Thread(target=self._bg_check_app_update, args=(manual,), daemon=True).start()
+
+    def _bg_check_app_update(self, manual=False):
+        try:
+            url = f"{UPDATE_REPO_RAW}/version.json?t={int(time.time())}"
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=10, context=SSL_CTX) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            r_ver = str(data.get("version") or "").strip()
+            r_bld = int(data.get("build") or 0)
+            r_chg = str(data.get("changelog") or "").strip()
+            with self.lock:
+                self.app_update_checking = False
+                if r_bld > APP_BUILD or (r_ver and r_ver != APP_VERSION and r_bld >= APP_BUILD):
+                    self.app_update_info = {
+                        "version": r_ver or str(r_bld),
+                        "build": r_bld,
+                        "changelog": r_chg,
+                    }
+                    self.app_update_status = f"Nova versao v{self.app_update_info['version']} (build {r_bld}) disponivel!"
+                else:
+                    self.app_update_info = None
+                    if manual:
+                        self.app_update_status = f"Voce ja esta na versao mais recente (v{APP_VERSION})."
+        except Exception as e:
+            with self.lock:
+                self.app_update_checking = False
+                if manual:
+                    self.app_update_status = f"Nao foi possivel checar atualizacao: {e}"
+
+    def start_app_update(self):
+        with self.lock:
+            info = dict(self.app_update_info) if self.app_update_info else None
+            self.state = "APP_UPDATE"
+            self.progress_step = "Atualizando Baixar Port..."
+            self.progress_pct = 0.0
+            self.progress_detail = "Conectando ao GitHub..."
+        threading.Thread(target=self._bg_run_app_update, args=(info,), daemon=True).start()
+
+    def _bg_run_app_update(self, info):
+        upd_tmp = os.path.join(TMP_ROOT, "_app_update")
+        try:
+            shutil.rmtree(upd_tmp, ignore_errors=True)
+            os.makedirs(upd_tmp, exist_ok=True)
+            ts = int(time.time())
+            if not info:
+                req_v = urllib.request.Request(f"{UPDATE_REPO_RAW}/version.json?t={ts}", headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req_v, timeout=12, context=SSL_CTX) as resp_v:
+                    vdata = json.loads(resp_v.read().decode("utf-8", "ignore"))
+                info = {
+                    "version": str(vdata.get("version") or APP_VERSION),
+                    "build": int(vdata.get("build") or APP_BUILD),
+                    "changelog": str(vdata.get("changelog") or ""),
+                }
+
+            total_f = len(UPDATE_FILES)
+            downloaded = []
+            for idx_f, fname in enumerate(UPDATE_FILES, 1):
+                with self.lock:
+                    self.progress_pct = ((idx_f - 1) / total_f) * 85.0
+                    self.progress_detail = f"Baixando {fname} ({idx_f}/{total_f})..."
+                url = f"{UPDATE_REPO_RAW}/{fname}?t={ts}"
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=25, context=SSL_CTX) as resp:
+                    raw = resp.read()
+                if not raw:
+                    raise RuntimeError(f"Arquivo vazio: {fname}")
+                tmp_p = os.path.join(upd_tmp, fname)
+                with open(tmp_p, "wb") as f:
+                    f.write(raw)
+                if fname.endswith(".py"):
+                    py_compile.compile(tmp_p, doraise=True)
+                downloaded.append((fname, tmp_p))
+
+            with self.lock:
+                self.progress_pct = 92.0
+                self.progress_detail = "Aplicando arquivos atualizados no cartao SD..."
+            for fname, tmp_p in downloaded:
+                dst_p = os.path.join(APP_DIR, fname)
+                shutil.copy2(tmp_p, dst_p)
+                if fname.endswith(".sh"):
+                    try:
+                        os.chmod(dst_p, 0o755)
+                    except Exception:
+                        pass
+
+            with open(JUST_UPDATED_PATH, "w", encoding="utf-8") as f:
+                json.dump(info, f, ensure_ascii=False)
+            try:
+                os.sync()
+            except Exception:
+                pass
+            shutil.rmtree(upd_tmp, ignore_errors=True)
+
+            with self.lock:
+                self.progress_pct = 100.0
+                self.progress_step = f"Atualizado para v{info['version']}!"
+                self.progress_detail = "Reiniciando aplicativo..."
+            time.sleep(1.2)
+            self._restart_after_update = True
+            self.running = False
+        except Exception as e:
+            shutil.rmtree(upd_tmp, ignore_errors=True)
+            with self.lock:
+                self.state = "ERROR"
+                self.error_msg = f"Falha ao atualizar aplicativo: {e}"
+
     def _build_sources_list(self):
         srcs = [{
             "id": "mc_store",
@@ -2463,19 +2608,31 @@ class AppGUI:
         if has_telegram_session():
             pri_194 = []
             others = []
+            has_builtin_194 = False
             for cs in self.custom_sources:
                 chat_val = cs["chat"]
+                is_def_194 = str(chat_val).strip().lower() == DEFAULT_TG_CHAT.lower()
+                if is_def_194:
+                    has_builtin_194 = True
                 entry = {
                     "id": f"tg:{chat_val}",
                     "kind": "telegram",
                     "chat": chat_val,
                     "label": cs["label"],
-                    "removable": True,
+                    "removable": not is_def_194,
                 }
                 if self._is_tg_group_194(chat_val, cs["label"]):
                     pri_194.append(entry)
                 else:
                     others.append(entry)
+            if not has_builtin_194:
+                pri_194.insert(0, {
+                    "id": f"tg:{DEFAULT_TG_CHAT}",
+                    "kind": "telegram",
+                    "chat": DEFAULT_TG_CHAT,
+                    "label": DEFAULT_TG_LABEL,
+                    "removable": False,
+                })
             srcs.extend(pri_194)
             srcs.extend(others)
             srcs.append({
@@ -3014,11 +3171,19 @@ class AppGUI:
                 self.kb_row = 0
                 self.kb_col = 0
                 self.state = "SEARCH"
+            elif act in ("L1", "R1"):
+                if self.app_update_info:
+                    self.start_app_update()
+                else:
+                    self.start_check_app_update(manual=True)
             elif act in ("SELECT", "L2", "R2", "X"):
                 self.source_menu_idx = 0
                 self.state = "SOURCES"
             elif act == "B":
-                self.running = False
+                if self.just_updated_banner:
+                    self.just_updated_banner = ""
+                else:
+                    self.running = False
             return
         if self.state == "LIST":
             if act == "Y":
@@ -3208,6 +3373,10 @@ class AppGUI:
             if act == "B":
                 self.cancel_install()
 
+        elif self.state == "APP_UPDATE":
+            if act == "B" and not self.progress_pct:
+                self.state = "HOME"
+
         elif self.state == "DONE":
             if act in ("L2", "R2", "SELECT"):
                 self.source_menu_idx = 0
@@ -3276,6 +3445,9 @@ class AppGUI:
         self.draw_text("Trimui Hub", 78, 12, self.font_lg, C_TEXT)
         self.draw_rounded_rect(226, 17, 68, 22, 11, C_ACCENT_SOFT, border_color=C_ACCENT, border_thickness=1)
         self.draw_text(f"v{APP_VERSION}", 260, 19, self.font_sm, C_CYAN, align="center")
+        if self.app_update_info:
+            self.draw_rounded_rect(304, 17, 178, 22, 11, (56, 42, 14, 255), border_color=C_YELLOW, border_thickness=1)
+            self.draw_text(f"Nova v{self.app_update_info['version']} [L1]", 393, 19, self.font_sm, C_YELLOW, align="center")
         self.draw_text("Jogos  •  Ports  •  Atualizacoes", 78, 40, self.font_sm, C_MUTED)
 
         # Right Telemetry (SD, Wi-Fi, Battery, Clock)
@@ -3339,11 +3511,30 @@ class AppGUI:
                 self.draw_rounded_rect(cx + 144, cy + 174, 230, 32, 10, C_BADGE, border_color=c["col"] if sel else C_BORDER, border_thickness=1)
                 self.draw_text(c["status"], cx + 259, cy + 181, self.font_sm, c["col"] if sel else C_MUTED, align="center")
 
-            self.draw_rounded_rect(64, 520, 1152, 56, 14, C_PANEL, border_color=C_BORDER, border_thickness=1)
-            self.draw_text(
-                "Dica: Aperte [SELECT] ou [X] para gerenciar Canais do Telegram e Pastas do Google Drive.",
-                W // 2, 538, self.font_sm, C_MUTED, align="center",
-            )
+            if self.just_updated_banner:
+                self.draw_rounded_rect(64, 514, 1152, 58, 14, C_GREEN_DARK, border_color=C_GREEN, border_thickness=2)
+                self.draw_text(
+                    self.just_updated_banner,
+                    W // 2, 533, self.font_sm, C_TEXT, max_w=1110, align="center",
+                )
+            elif self.app_update_info:
+                self.draw_rounded_rect(64, 514, 1152, 58, 14, (44, 34, 14, 255), border_color=C_YELLOW, border_thickness=2)
+                self.draw_text(
+                    f"Atualizacao disponivel: v{self.app_update_info['version']} (build {self.app_update_info['build']})! Aperte [L1] ou [R1] para atualizar o app.",
+                    W // 2, 533, self.font_sm, C_YELLOW, max_w=1110, align="center",
+                )
+            elif self.app_update_status:
+                self.draw_rounded_rect(64, 514, 1152, 58, 14, C_PANEL, border_color=C_CYAN, border_thickness=1)
+                self.draw_text(
+                    self.app_update_status,
+                    W // 2, 533, self.font_sm, C_CYAN, max_w=1110, align="center",
+                )
+            else:
+                self.draw_rounded_rect(64, 514, 1152, 58, 14, C_PANEL, border_color=C_BORDER, border_thickness=1)
+                self.draw_text(
+                    "Dica: [SELECT] Fontes (TG / Drive)   •   [Y] Busca Global   •   [L1] Checar Atualizacao do App",
+                    W // 2, 533, self.font_sm, C_MUTED, align="center",
+                )
 
         elif self.state == "LOADING":
             self.draw_rounded_rect(220, 260, 840, 170, 18, C_PANEL, border_color=C_ACCENT, border_thickness=2, shadow=True)
@@ -3606,6 +3797,21 @@ class AppGUI:
             self.draw_rounded_rect(548, 386, 260, 50, 14, C_CARD, border_color=C_BORDER, border_thickness=1)
             self.draw_text("[B] Cancelar Download", 678, 400, self.font_md, C_TEXT, align="center")
 
+        elif self.state == "APP_UPDATE":
+            self.draw_rounded_rect(220, 200, 840, 280, 20, C_PANEL, border_color=C_CYAN, border_thickness=2, shadow=True)
+            with self.lock:
+                step = self.progress_step
+                pct = self.progress_pct
+                detail = self.progress_detail
+            self.draw_text(step or "Atualizando Baixar Port...", W // 2, 236, self.font_lg, C_CYAN, align="center", max_w=780)
+            self.draw_rounded_rect(270, 300, 740, 28, 14, (12, 15, 24, 255), border_color=C_BORDER, border_thickness=1)
+            fill_w = int(736 * max(0.0, min(100.0, pct)) / 100.0)
+            if fill_w > 4:
+                self.draw_rounded_rect(272, 302, fill_w, 24, 12, C_ACCENT)
+            self.draw_text(f"{int(pct)}%", W // 2, 305, self.font_sm, C_TEXT, align="center")
+            self.draw_text(detail, W // 2, 356, self.font_md, C_MUTED, align="center", max_w=780)
+            self.draw_text("Suas chaves e configuracoes pessoais sao preservadas.", W // 2, 412, self.font_sm, C_GREEN, align="center")
+
         elif self.state == "DONE":
             self.draw_rounded_rect(220, 210, 840, 270, 20, C_PANEL, border_color=C_GREEN, border_thickness=2, shadow=True)
             self.draw_text("Instalacao Concluida!", W // 2, 248, self.font_lg, C_GREEN, align="center")
@@ -3722,7 +3928,8 @@ class AppGUI:
         self.draw_rect(0, 662, W, 58, C_TOPBAR)
         self.draw_rect(0, 662, W, 1, C_BORDER)
         if self.state == "HOME":
-            legend = "[D-Pad] Navegar   [A] Selecionar   [SELECT] Fontes (TG / Drive)   [B] Sair"
+            upd_hint = "   [L1] Atualizar App" if self.app_update_info else "   [L1] Checar Versao"
+            legend = f"[D-Pad] Navegar   [A] Abrir   [Y] Buscar   [SELECT] Fontes{upd_hint}   [B] Sair"
         elif self.state == "SOURCES":
             legend = "[Cima/Baixo] Navegar   [A] Abrir / Adicionar   [Y] Remover   [B] Voltar"
         elif self.state == "SEARCH":
@@ -3740,6 +3947,7 @@ class AppGUI:
         self.renderer.present()
 
     def run(self):
+        self._restart_after_update = False
         try:
             while self.running:
                 for event in sdl2.ext.get_events():
@@ -3775,10 +3983,14 @@ class AppGUI:
             self.cover_cache.clear()
             self.bg_tex = None
             self.bg_home_tex = None
+            self.renderer = None
+            self.window = None
             self.font_lg = None
             self.font_md = None
             self.font_sm = None
             sdl2.ext.quit()
+        if self._restart_after_update:
+            os.execv(sys.executable, [sys.executable, os.path.join(APP_DIR, "baixar_port_gui.py")])
 
 
 if __name__ == "__main__":

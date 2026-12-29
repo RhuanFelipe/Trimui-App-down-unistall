@@ -12,3 +12,4 @@ trimui-admin.key
 gofile.key
 *.session
 *.session-journal
+.just_updated
