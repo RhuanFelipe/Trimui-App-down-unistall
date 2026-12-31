@@ -57,8 +57,8 @@ if not os.path.isfile(FONT_PATH):
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64)"
 W, H = 1280, 720
-APP_VERSION = "1.1.3"
-APP_BUILD = 5
+APP_VERSION = "1.1.4"
+APP_BUILD = 6
 UPDATE_REPO_RAW = "https://raw.githubusercontent.com/RhuanFelipe/Trimui-App-down-unistall/main/Apps/BaixarPort"
 UPDATE_FILES = ("baixar_port_gui.py", "baixar_port.py", "config.json", "version.json", "launch.sh", "run.sh")
 JUST_UPDATED_PATH = os.path.join(APP_DIR, ".just_updated")
@@ -474,15 +474,26 @@ def _is_tg_image_msg(msg):
     return False
 
 
+def _norm_cover_match_key(text):
+    t = str(text or "").lower()
+    t = re.sub(r"\(\s*cr[eé]ditos.*$", "", t, flags=re.I)
+    t = re.sub(r"\.(part\d+\.)?(rar|zip|7z)(\.\d{3})?$", "", t, flags=re.I)
+    t = re.sub(r"[^a-z0-9]+", "", t)
+    return t
+
+
 def _attach_tg_covers(raw_msgs, groups):
     if not raw_msgs or not groups:
         return
     ordered = sorted(raw_msgs, key=lambda m: m.id)
     arc_msg_ids = {}
     img_msgs = []
+    seen_img_ids = set()
     for msg in ordered:
         if _is_tg_image_msg(msg):
-            img_msgs.append(msg)
+            if msg.id not in seen_img_ids:
+                seen_img_ids.add(msg.id)
+                img_msgs.append(msg)
         elif getattr(msg, "document", None) and getattr(msg, "file", None):
             fname = msg.file.name or ""
             gkey, _, _, _ = split_multipart_name(fname)
@@ -499,33 +510,47 @@ def _attach_tg_covers(raw_msgs, groups):
                 return True
         return False
 
-    for gkey, grp in groups.items():
+    # Process newest archives first so recent games keep their exact cover
+    sorted_groups = sorted(
+        groups.items(),
+        key=lambda kv: max((p["tg_msg_id"] for p in (kv[1].get("parts") or [])), default=0),
+        reverse=True,
+    )
+
+    for gkey, grp in sorted_groups:
         if grp.get("cover_msg_id"):
+            used_imgs.add(grp["cover_msg_id"])
             continue
         parts = grp.get("parts") or []
         if not parts:
             continue
         min_pid = min(p["tg_msg_id"] for p in parts)
         max_pid = max(p["tg_msg_id"] for p in parts)
-        ref_ts = max(p.get("date_ts", 0.0) for p in parts)
+        min_ts = min(p.get("date_ts", 0.0) for p in parts)
+        max_ts = max(p.get("date_ts", 0.0) for p in parts)
+        g_norm = _norm_cover_match_key(grp.get("canon_name") or gkey)
 
         arc_grouped = set()
         arc_senders = set()
+        arc_reply_ids = set()
         for msg in ordered:
             if arc_msg_ids.get(msg.id) == gkey:
                 if getattr(msg, "grouped_id", None):
                     arc_grouped.add(msg.grouped_id)
                 if getattr(msg, "sender_id", None) is not None:
                     arc_senders.add(msg.sender_id)
+                r_to = getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None)
+                if r_to:
+                    arc_reply_ids.add(r_to)
 
         best_img = None
         part_id_set = {p["tg_msg_id"] for p in parts}
-        # 0. Direct reply to the archive message
+        # 0. Direct reply (image replies to archive, or archive replies to image)
         for im in img_msgs:
             if im.id in used_imgs:
                 continue
             r_to = getattr(getattr(im, "reply_to", None), "reply_to_msg_id", None)
-            if r_to in part_id_set:
+            if r_to in part_id_set or im.id in arc_reply_ids:
                 best_img = im
                 break
 
@@ -536,7 +561,47 @@ def _attach_tg_covers(raw_msgs, groups):
                     best_img = im
                     break
 
-        # 2. Image posted right after the .rar/.zip/.7z (primary pattern in group)
+        # 2. Caption title match on nearby photo (e.g. "Real Racing 3" <-> "realracing3.rar")
+        if best_img is None and len(g_norm) >= 4:
+            cands_title = []
+            for im in img_msgs:
+                if im.id in used_imgs:
+                    continue
+                dist = min(abs(im.id - min_pid), abs(im.id - max_pid))
+                if dist > 80:
+                    continue
+                cap = (getattr(im, "raw_text", None) or getattr(im, "message", None) or "").strip()
+                im_norm = _norm_cover_match_key(cap)
+                if not im_norm or len(im_norm) < 4:
+                    continue
+                if im_norm == g_norm or (len(im_norm) >= 6 and (im_norm in g_norm or g_norm in im_norm)):
+                    same_sender = 0 if (not arc_senders or getattr(im, "sender_id", None) in arc_senders) else 1
+                    cands_title.append((same_sender, dist, im))
+            if cands_title:
+                cands_title.sort(key=lambda x: (x[0], x[1]))
+                best_img = cands_title[0][2]
+
+        # 3. Primary group pattern: image posted BEFORE the archive (cover first, .rar/.zip/.7z after)
+        if best_img is None:
+            cands_before = []
+            for im in img_msgs:
+                if im.id in used_imgs or im.id >= min_pid:
+                    continue
+                gap_id = min_pid - im.id
+                if gap_id > 45:
+                    continue
+                if _has_other_archive_between(im.id, min_pid, gkey):
+                    continue
+                im_ts = im.date.timestamp() if getattr(im, "date", None) else min_ts
+                if gap_id > 3 and abs(min_ts - im_ts) > 14400:
+                    continue
+                same_sender = 0 if (not arc_senders or getattr(im, "sender_id", None) in arc_senders) else 1
+                cands_before.append((same_sender, gap_id, im))
+            if cands_before:
+                cands_before.sort(key=lambda x: (x[0], x[1]))
+                best_img = cands_before[0][2]
+
+        # 4. Fallback: image posted right AFTER the archive
         if best_img is None:
             cands_after = []
             for im in img_msgs:
@@ -547,8 +612,8 @@ def _attach_tg_covers(raw_msgs, groups):
                     break
                 if _has_other_archive_between(max_pid, im.id, gkey):
                     continue
-                im_ts = im.date.timestamp() if getattr(im, "date", None) else ref_ts
-                if gap_id > 3 and abs(im_ts - ref_ts) > 3600:
+                im_ts = im.date.timestamp() if getattr(im, "date", None) else max_ts
+                if gap_id > 3 and abs(im_ts - max_ts) > 3600:
                     continue
                 same_sender = 0 if (not arc_senders or getattr(im, "sender_id", None) in arc_senders) else 1
                 cands_after.append((same_sender, gap_id, im))
@@ -556,32 +621,12 @@ def _attach_tg_covers(raw_msgs, groups):
                 cands_after.sort(key=lambda x: (x[0], x[1]))
                 best_img = cands_after[0][2]
 
-        # 3. Fallback: image posted right before the archive
-        if best_img is None:
-            cands_before = []
-            for im in img_msgs:
-                if im.id in used_imgs or im.id >= min_pid:
-                    continue
-                gap_id = min_pid - im.id
-                if gap_id > 10:
-                    continue
-                if _has_other_archive_between(im.id, min_pid, gkey):
-                    continue
-                im_ts = im.date.timestamp() if getattr(im, "date", None) else ref_ts
-                if gap_id > 3 and abs(ref_ts - im_ts) > 1800:
-                    continue
-                same_sender = 0 if (not arc_senders or getattr(im, "sender_id", None) in arc_senders) else 1
-                cands_before.append((same_sender, gap_id, im))
-            if cands_before:
-                cands_before.sort(key=lambda x: (x[0], x[1]))
-                best_img = cands_before[0][2]
-
         if best_img is not None:
             used_imgs.add(best_img.id)
             grp["cover_msg_id"] = best_img.id
 
 
-def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offset_id=0, msg_limit=TG_PAGE_MSGS, existing_groups=None):
+def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offset_id=0, msg_limit=TG_PAGE_MSGS, existing_groups=None, preload_covers=8):
     async def _run():
         asyncio.get_running_loop().time = time.time
         client = _create_telegram_client()
@@ -603,6 +648,7 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
             scanned = 0
             min_msg_id = 0
             raw_msgs = []
+            photo_by_id = {}
 
             def _process_tg_msg(msg):
                 nonlocal scanned, min_msg_id
@@ -610,6 +656,8 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
                 if min_msg_id == 0 or msg.id < min_msg_id:
                     min_msg_id = msg.id
                 raw_msgs.append(msg)
+                if _is_tg_image_msg(msg):
+                    photo_by_id[msg.id] = msg
                 if not getattr(msg, "document", None) or not getattr(msg, "file", None):
                     return
                 if msg.id in seen_ids:
@@ -644,6 +692,39 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
 
             used_topic_search = False
             if topic_id is not None:
+                # 1. Load cover IMAGES FIRST before querying .rar/.zip/.7z documents
+                try:
+                    p_off = offset_id
+                    for _ in range(2):
+                        res_p = await client(functions.messages.SearchRequest(
+                            peer=peer,
+                            q="",
+                            filter=types.InputMessagesFilterPhotos(),
+                            min_date=None,
+                            max_date=None,
+                            offset_id=p_off,
+                            add_offset=0,
+                            limit=100,
+                            max_id=0,
+                            min_id=0,
+                            hash=0,
+                            top_msg_id=topic_id,
+                        ))
+                        p_msgs = getattr(res_p, "messages", None) or []
+                        if not p_msgs:
+                            break
+                        for pm in p_msgs:
+                            raw_msgs.append(pm)
+                            if _is_tg_image_msg(pm):
+                                photo_by_id[pm.id] = pm
+                        min_p_id = min(pm.id for pm in p_msgs)
+                        if len(p_msgs) < 100:
+                            break
+                        p_off = min_p_id
+                except Exception:
+                    pass
+
+                # 2. Then load archive documents (.rar, .zip, .7z)
                 try:
                     res = await client(functions.messages.SearchRequest(
                         peer=peer,
@@ -664,34 +745,6 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
                         used_topic_search = True
                         for m in msgs:
                             _process_tg_msg(m)
-                        try:
-                            p_off = offset_id
-                            for _ in range(2):
-                                res_p = await client(functions.messages.SearchRequest(
-                                    peer=peer,
-                                    q="",
-                                    filter=types.InputMessagesFilterPhotos(),
-                                    min_date=None,
-                                    max_date=None,
-                                    offset_id=p_off,
-                                    add_offset=0,
-                                    limit=100,
-                                    max_id=0,
-                                    min_id=0,
-                                    hash=0,
-                                    top_msg_id=topic_id,
-                                ))
-                                p_msgs = getattr(res_p, "messages", None) or []
-                                if not p_msgs:
-                                    break
-                                for pm in p_msgs:
-                                    raw_msgs.append(pm)
-                                min_p_id = min(pm.id for pm in p_msgs)
-                                if len(p_msgs) < 100 or min_p_id <= min_msg_id:
-                                    break
-                                p_off = min_p_id
-                        except Exception:
-                            pass
                 except Exception:
                     used_topic_search = False
 
@@ -707,6 +760,30 @@ def fetch_telegram_files(chat_target="me", source_label="Telegram Salvos", offse
             eff_limit = min(100, max(msg_limit, 60)) if used_topic_search else (max(msg_limit, 200) if topic_id is not None else max(msg_limit, 120))
             has_more = (scanned >= eff_limit and min_msg_id > 1)
             items = _merge_tg_groups(groups, None)
+
+            # 3. Pre-download cover images on this same connection so cards open with images ready
+            if preload_covers and items:
+                os.makedirs(COVERS_DIR, exist_ok=True)
+                preloaded = 0
+                for it in items:
+                    if preloaded >= preload_covers:
+                        break
+                    cov_mid = it.get("tg_cover_msg_id")
+                    if not cov_mid:
+                        continue
+                    out_path = os.path.join(COVERS_DIR, f"{it['id']}.jpg")
+                    if os.path.isfile(out_path) and os.path.getsize(out_path) > 500:
+                        continue
+                    pmsg = photo_by_id.get(cov_mid)
+                    if pmsg is None:
+                        continue
+                    try:
+                        dl_res = await _download_tg_cover_with_client(client, pmsg, out_path)
+                        if dl_res:
+                            preloaded += 1
+                    except Exception:
+                        pass
+
             return items, groups, min_msg_id, has_more
         finally:
             await client.disconnect()
@@ -1180,6 +1257,38 @@ def _fetch_wiki_cover(q, rem_timeout):
 _TG_COVER_LOCK = threading.Lock()
 
 
+async def _download_tg_cover_with_client(client, msg, out_path):
+    if not msg or not _is_tg_image_msg(msg):
+        return None
+    tmp_p = out_path + ".tg_tmp"
+    res = await client.download_media(msg, file=tmp_p)
+    if res and os.path.isfile(res) and os.path.getsize(res) > 500:
+        is_webp_bytes = False
+        try:
+            with open(res, "rb") as fb:
+                hdr = fb.read(12)
+            is_webp_bytes = (len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP")
+        except Exception:
+            pass
+        if res.lower().endswith(".webp") or is_webp_bytes:
+            try:
+                from PIL import Image
+                im = Image.open(res).convert("RGB")
+                im.save(out_path, format="JPEG", quality=88)
+                os.remove(res)
+                return out_path
+            except Exception:
+                try:
+                    os.remove(res)
+                except Exception:
+                    pass
+                return None
+        if res != out_path:
+            shutil.move(res, out_path)
+        return out_path
+    return None
+
+
 def _download_telegram_cover(chat_target, msg_id, out_path):
     async def _run():
         asyncio.get_running_loop().time = time.time
@@ -1191,34 +1300,7 @@ def _download_telegram_cover(chat_target, msg_id, out_path):
             base_chat, _ = parse_tg_chat_target(chat_target)
             peer = await _resolve_tg_peer(client, base_chat)
             msg = await client.get_messages(peer, ids=int(msg_id))
-            if not msg or not _is_tg_image_msg(msg):
-                return None
-            tmp_p = out_path + ".tg_tmp"
-            res = await client.download_media(msg, file=tmp_p)
-            if res and os.path.isfile(res) and os.path.getsize(res) > 500:
-                is_webp_bytes = False
-                try:
-                    with open(res, "rb") as fb:
-                        hdr = fb.read(12)
-                    is_webp_bytes = (len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP")
-                except Exception:
-                    pass
-                if res.lower().endswith(".webp") or is_webp_bytes:
-                    try:
-                        from PIL import Image
-                        im = Image.open(res).convert("RGB")
-                        im.save(out_path, format="JPEG", quality=88)
-                        os.remove(res)
-                        return out_path
-                    except Exception:
-                        try:
-                            os.remove(res)
-                        except Exception:
-                            pass
-                        return None
-                if res != out_path:
-                    shutil.move(res, out_path)
-                return out_path
+            return await _download_tg_cover_with_client(client, msg, out_path)
         except Exception:
             pass
         finally:
